@@ -43,6 +43,15 @@ class PaynetApi
             CURLOPT_RETURNTRANSFER => 1
         ));
 
+        // Only https: a gateway url saved before the settings required https is not used over http
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            curl_setopt($curl, CURLOPT_PROTOCOLS_STR, 'https');
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
+        } else {
+            curl_setopt($curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));
         $response = curl_exec($curl);
 

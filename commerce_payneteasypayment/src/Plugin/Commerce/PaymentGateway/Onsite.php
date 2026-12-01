@@ -21,6 +21,7 @@ use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Url;
 use Drupal\commerce\Response\NeedsRedirectException;
 use Drupal\commerce_payneteasypayment\Classes\Api\PaynetApi;
+use Drupal\commerce_payneteasypayment\Classes\Common\GatewayRequestLimit;
 use Drupal\commerce_payneteasypayment\Classes\Common\PaynetEasyLogger;
 use Drupal\commerce_payneteasypayment\Classes\Exception\PaynetEasyException;
 use Symfony\Component\HttpFoundation\Request;
@@ -158,16 +159,21 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             ]
         ];
 
-        $form['mode'] = [
-            '#title' => $this->t('Mode'),
-            '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
-            '#default_value' => $this->configuration['mode'] ?? 'test',
-            '#type' => 'select',
-            '#options' => [
-                'test' => $this->t('Test (sandbox)'),
-                'live' => $this->t('Live'),
-            ],
-        ];
+        // Commerce has its own mode switch: it is kept, only explained
+        if (isset($form['mode'])) {
+            $form['mode']['#description'] = $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.');
+        } else {
+            $form['mode'] = [
+                '#title' => $this->t('Mode'),
+                '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
+                '#default_value' => $this->configuration['mode'] ?? 'test',
+                '#type' => 'select',
+                '#options' => [
+                    'test' => $this->t('Test (sandbox)'),
+                    'live' => $this->t('Live'),
+                ],
+            ];
+        }
 
         $form['live_url'] = [
             '#title' => $this->t('Gateway url (LIVE)'),
@@ -218,12 +224,12 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             $url = trim((string) ($values[$field] ?? ''));
             if ($url === '') {
                 if ($selected) {
-                    $form_state->setErrorByName($field, $this->t('The gateway url of the selected mode is required.'));
+                    $form_state->setError($form[$field], $this->t('The gateway url of the selected mode is required.'));
                 }
                 continue;
             }
             if (!$this->isHttpsUrl($url)) {
-                $form_state->setErrorByName($field, $this->t('The gateway url must be an https:// address with a host name.'));
+                $form_state->setError($form[$field], $this->t('The gateway url must be an https:// address with a host name.'));
             }
         }
     }
@@ -555,22 +561,36 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             $address[$key] = (string) ($address[$key] ?? '');
         }
 
-        // A card submitted again must not send a second sale while the previous
-        // one is in progress or approved and not recorded yet.
-        $previous = $this->getUnfinishedAttemptStatus($order);
-        if ($previous === 'approved') {
-            return;
-        }
-        if ($previous === 'processing') {
+        // Two card submits at the same time must not send two sales: the check of
+        // the previous attempt and the new sale run under the order lock, which
+        // the payment step and the server callback use too.
+        $lock = \Drupal::lock();
+        $lockName = 'commerce_payneteasypayment:order:' . $order->id();
+        if (!$lock->acquire($lockName, 30.0)) {
             \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
-            throw new PaymentGatewayException('PaynetEasy payment for order ' . $order->id() . ' is still processing.');
+            throw new PaymentGatewayException('PaynetEasy payment for order ' . $order->id() . ' is being sent by another request.');
         }
 
         try {
-            $response = $this->getPaynetPayment($order, $address, $payment_details);
-        } catch (PaynetEasyException $e) {
-            $this->logger->error('Sale request failed for order ' . $order->id() . ': ' . $e->getMessage());
-            throw new PaymentGatewayException('The payment could not be processed. Please try again or use another payment method.');
+            // A card submitted again must not send a second sale while the previous
+            // one is in progress or approved and not recorded yet.
+            $previous = $this->getUnfinishedAttemptStatus($order);
+            if ($previous === 'approved') {
+                return;
+            }
+            if ($previous === 'processing') {
+                \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
+                throw new PaymentGatewayException('PaynetEasy payment for order ' . $order->id() . ' is still processing.');
+            }
+
+            try {
+                $response = $this->getPaynetPayment($order, $address, $payment_details);
+            } catch (PaynetEasyException $e) {
+                $this->logger->error('Sale request failed for order ' . $order->id() . ': ' . $e->getMessage());
+                throw new PaymentGatewayException('The payment could not be processed. Please try again or use another payment method.');
+            }
+        } finally {
+            $lock->release($lockName);
         }
 
         // The gateway did not accept the sale: stop here, not at the payment step
@@ -626,6 +646,14 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             return '';
         }
         return trim((string) ($status['status'] ?? '')) === 'processing' ? (string) ($status['html'] ?? '') : '';
+    }
+
+    /**
+     * TRUE if the server callback is signed by the gateway for this order.
+     */
+    public function isSignedCallback(Request $request, OrderInterface $order): bool
+    {
+        return GatewayRequestLimit::isSignedByGateway($request, (string) $order->id(), (string) ($this->configuration['control_key'] ?? ''));
     }
 
     /**

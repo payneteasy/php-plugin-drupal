@@ -64,7 +64,8 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                 $e->getMessage(),
                 $orderId ?: ''
             ), $context);
-            \Drupal::messenger()->addError($e->getMessage());
+            // The details (e.g. a connection error with the gateway host) are in the log only
+            \Drupal::messenger()->addError(t('The payment could not be started. Please try again.'));
             return $form;
         }
 

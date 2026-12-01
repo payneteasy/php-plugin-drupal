@@ -3,6 +3,7 @@
 namespace Drupal\commerce_payneteasypayment\Controller;
 
 use Drupal\commerce_order\Entity\OrderInterface;
+use Drupal\commerce_payneteasypayment\Classes\Common\GatewayRequestLimit;
 use Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetpaymentOffsite;
 use Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\Onsite;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
@@ -40,8 +41,9 @@ class ReturnController {
 
         // Card payment: the server callback has its own address and no session.
         // It is answered at once, because the gateway may not follow a redirect.
+        // A notification signed by the gateway is not limited per address.
         if ($onsite && $request->query->get('callback')) {
-            if (!$this->mayAskGateway($request)) {
+            if (!$onsite->isSignedCallback($request, $commerce_order) && !$this->mayAskGateway($request)) {
                 return new Response('Too many requests', 429);
             }
             try {
@@ -91,7 +93,7 @@ class ReturnController {
 
         if ($gateway && $gateway->getPlugin() instanceof PaynetpaymentOffsite && $this->mayAskGateway($request)) {
             try {
-                $gateway->getPlugin()->onNotify(new Request(['client_orderid' => (string) $commerce_order->id()]));
+                $gateway->getPlugin()->updateFromGateway($commerce_order);
             }
             catch (\Throwable $e) {
                 // The server callback will update the order.
@@ -137,20 +139,9 @@ class ReturnController {
      * Limits the gateway requests that anyone can cause without a checkout
      * session, per client address. Called only right before a gateway request,
      * so only gateway requests are counted.
-     *
-     * There is deliberately no per-order limit: an order number is easy to
-     * guess, and an outsider who used up a per-order counter would stop the
-     * real customer's return from reaching the gateway. The per-address limit
-     * still bounds what one client can cause.
      */
     private function mayAskGateway(Request $request): bool {
-        $flood = \Drupal::flood();
-        $byClient = 'ip:' . $request->getClientIp();
-        if (!$flood->isAllowed('commerce_payneteasypayment.status', 60, 600, $byClient)) {
-            return FALSE;
-        }
-        $flood->register('commerce_payneteasypayment.status', 600, $byClient);
-        return TRUE;
+        return GatewayRequestLimit::mayAskGateway($request);
     }
 
     /**
