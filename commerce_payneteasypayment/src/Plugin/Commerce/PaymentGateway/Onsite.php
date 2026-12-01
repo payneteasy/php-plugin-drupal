@@ -48,7 +48,6 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     private string $login;
     private string $control_key;
     private string $endpoint_id;
-    private bool $test_mode;
     private bool $logging;
     private bool $three_d_secure;
     private string $live_url;
@@ -60,10 +59,6 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         parent::__construct($configuration, $plugin_id, $plugin_definition, $entity_type_manager, $payment_type_manager, $payment_method_type_manager, $time, $minor_units_converter);
 
         $this->setPayneteasyLogger();
-
-        $this->test_mode = true;
-        if (isset($configuration['mode']) && $configuration['mode'] == 'live')
-            $this->test_mode = false;
 
         if (isset($configuration['logging']))
             $this->logging = $configuration['logging'] == '1' ? true : false;
@@ -100,6 +95,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 'endpoint_id' => '',
                 'logging' => false,
                 'three_d_secure' => false,
+                'mode' => 'test',
                 'live_url' => '',
                 'sandbox_url' => '',
             ] + parent::defaultConfiguration();
@@ -162,6 +158,17 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             ]
         ];
 
+        $form['mode'] = [
+            '#title' => $this->t('Mode'),
+            '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
+            '#default_value' => $this->configuration['mode'] ?? 'test',
+            '#type' => 'select',
+            '#options' => [
+                'test' => $this->t('Test (sandbox)'),
+                'live' => $this->t('Live'),
+            ],
+        ];
+
         $form['live_url'] = [
             '#title' => $this->t('Gateway url (LIVE)'),
             '#description' => $this->t('https://gate.payneteasy.com/ etc.'),
@@ -177,6 +184,63 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         ];
 
         return $form;
+    }
+
+
+    /**
+     * Gateway url for the configured mode.
+     * A missing mode (sites configured before the setting existed) means test.
+     * @return string - the live url for live mode, the sandbox url otherwise
+     */
+    private function gatewayUrl(): string
+    {
+        return ($this->configuration['mode'] ?? 'test') === 'live'
+            ? (string) ($this->configuration['live_url'] ?? '')
+            : (string) ($this->configuration['sandbox_url'] ?? '');
+    }
+
+
+    /**
+     * Checks the gateway urls: the url of the selected mode is required, and
+     * every url that is given must be an https address with a host name.
+     * @param array $form - settings form array
+     * @param object $form_state - settings form state
+     * @return void
+     */
+    public function validateConfigurationForm(array &$form, FormStateInterface $form_state)
+    {
+        parent::validateConfigurationForm($form, $form_state);
+
+        $values = $form_state->getValue($form['#parents']) ?? [];
+        $live_mode = ($values['mode'] ?? 'test') === 'live';
+        foreach (['live_url', 'sandbox_url'] as $field) {
+            $selected = $field === 'live_url' ? $live_mode : !$live_mode;
+            $url = trim((string) ($values[$field] ?? ''));
+            if ($url === '') {
+                if ($selected) {
+                    $form_state->setErrorByName($field, $this->t('The gateway url of the selected mode is required.'));
+                }
+                continue;
+            }
+            if (!$this->isHttpsUrl($url)) {
+                $form_state->setErrorByName($field, $this->t('The gateway url must be an https:// address with a host name.'));
+            }
+        }
+    }
+
+
+    /**
+     * TRUE if the url uses https and has a valid host name.
+     * @param string $url - gateway url
+     * @return bool
+     */
+    private function isHttpsUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        return is_array($parts)
+            && strtolower($parts['scheme'] ?? '') === 'https'
+            && !empty($parts['host'])
+            && filter_var($parts['host'], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== FALSE;
     }
 
 
@@ -197,6 +261,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             $this->configuration['endpoint_id'] = $values['endpoint_id'];
             $this->configuration['logging'] = $values['logging'];
             $this->configuration['three_d_secure'] = $values['three_d_secure'];
+            $this->configuration['mode'] = ($values['mode'] ?? 'test') === 'live' ? 'live' : 'test';
             $this->configuration['live_url'] = $values['live_url'];
             $this->configuration['sandbox_url'] = $values['sandbox_url'];
         }
@@ -225,10 +290,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             __FUNCTION__ . ' > saleDirect - INPUT: ', [
             'arguments' => [
                 'order_id' => $orderId,
-                'email' => $email,
-                'time' => time(),
-                'amount' => floatval($amount),
-                '$address' => $address
+                'amount' => floatval($amount)
             ]
         ]);
 
@@ -271,9 +333,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         ];
         $data['control'] = $this->signPaymentRequest($data, $this->configuration['endpoint_id'], $this->configuration['control_key']);
 
-        $action_url = $this->configuration['live_url'];
-        if ($this->configuration['mode'] == 'test')
-            $action_url = $this->configuration['sandbox_url'];
+        $action_url = $this->gatewayUrl();
 
         $paynetApi = new PaynetApi();
 
@@ -286,7 +346,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         // Logging output
         $this->logger->debug(
             __FUNCTION__ . ' > saleDirect - OUTPUT: ', [
-            'response' => $response
+            'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
         ]);
 
         if (isset($response['paynet-order-id'])) {
@@ -346,7 +406,11 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             $lockName = 'commerce_payneteasypayment:order:' . $orderId;
             if (!$lock->acquire($lockName, 30.0)) {
                 $lock->wait($lockName, 30);
-                $lock->acquire($lockName, 30.0);
+                // Still locked: another request is recording this sale. Stop here and
+                // leave the payment and the order unchanged; the customer retries.
+                if (!$lock->acquire($lockName, 30.0)) {
+                    throw new PaymentGatewayException('The payment is being recorded. Please try again in a moment.');
+                }
             }
             $remoteId = trim((string) ($status['paynet-order-id'] ?? ''));
             if ($remoteId !== '' && $this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
@@ -372,35 +436,6 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         }
     }
 
-
-    /**
-     * {@inheritdoc}
-     */
-    public function capturePayment(PaymentInterface $payment, ?Price $amount = NULL)
-    {
-        $this->assertPaymentState($payment, ['authorization']);
-        $amount = $amount ?: $payment->getAmount();
-        $order = $payment->getOrder();
-        $orderId = $order->id();
-        $status = $this->getPaymentStatus($orderId);
-        if (trim($status['status']) == 'processing') {
-            $payment->setState('authorization');
-        } elseif (trim($status['status']) == 'approved') {
-            $payment->setState('completed');
-        }
-        $payment->setAmount($amount);
-        $payment->save();
-    }
-
-    /**
-     * {@inheritdoc}
-     */
-    public function voidPayment(PaymentInterface $payment)
-    {
-        $this->assertPaymentState($payment, ['authorization']);
-        $payment->setState('authorization_voided');
-        $payment->save();
-    }
 
     /**
      * {@inheritdoc}
@@ -431,9 +466,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             $this->configuration['control_key']
         );
 
-        $action_url = $this->configuration['live_url'];
-        if ($this->configuration['mode'] == 'test')
-            $action_url = $this->configuration['sandbox_url'];
+        $action_url = $this->gatewayUrl();
 
         $paynetApi = new PaynetApi();
 
@@ -743,9 +776,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         ];
         $data['control'] = $this->signStatusRequest($data, $this->configuration['login'], $this->configuration['control_key']);
 
-        $action_url = $this->configuration['live_url'];
-        if ($this->configuration['mode'] == 'test')
-            $action_url = $this->configuration['sandbox_url'];
+        $action_url = $this->gatewayUrl();
 
         // Logging input
         $this->logger->debug(
@@ -767,7 +798,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         // Logging output
         $this->logger->debug(
             __FUNCTION__ . ' > status - OUTPUT: ', [
-            'response' => $response
+            'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
         ]);
 
         return $response;
@@ -814,7 +845,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         $this->logger = $logger
             ->setOption('showBacktrace', true)
             ->setOption('maskSensitiveData', true)
-            ->setLogFilePath(PaynetEasyLogger::getLogDirectory() . '/payneteasy-' . date('d-m-Y') . '.log')
+            ->setLogFilePath(PaynetEasyLogger::getLogFile())
             ->setCustomRecording(function($message) use ($logger) {
                 if ($this->configuration['logging'] == '1')
                     $logger->writeToFile($message);

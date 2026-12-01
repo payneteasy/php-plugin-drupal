@@ -13,6 +13,9 @@ commerce_payment.commerce_payment_gateway.plugin.paynetpayment_offsite:
     logging:
       type: boolean
       label: 'Logging'
+    mode:
+      type: string
+      label: 'Mode'
     live_url:
       type: string
       label: 'Gateway url (LIVE)'
@@ -38,6 +41,9 @@ commerce_payment.commerce_payment_gateway.plugin.paynetpayment_onsite:
     three_d_secure:
       type: boolean
       label: '3D Secure'
+    mode:
+      type: string
+      label: 'Mode'
     live_url:
       type: string
       label: 'Gateway url (LIVE)'

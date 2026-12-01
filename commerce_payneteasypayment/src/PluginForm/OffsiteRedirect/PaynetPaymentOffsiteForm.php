@@ -130,10 +130,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             __FUNCTION__ . ' > saleForm - INPUT: ', [
             'arguments' => [
                 'order_id' => $orderId,
-                'email' => $email,
-                'time' => time(),
-                'amount' => floatval($amount),
-                '$address' => $address
+                'amount' => floatval($amount)
             ]
         ]);
 
@@ -179,7 +176,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
         // Logging output
         $this->logger->debug(
             __FUNCTION__ . ' > saleForm - OUTPUT: ', [
-            'response' => $response
+            'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
         ]);
 
         if (isset($response['paynet-order-id'])) {
@@ -222,7 +219,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
         $this->logger = $logger
             ->setOption('showBacktrace', true)
             ->setOption('maskSensitiveData', true)
-            ->setLogFilePath(PaynetEasyLogger::getLogDirectory() . '/payneteasy-' . date('d-m-Y') . '.log')
+            ->setLogFilePath(PaynetEasyLogger::getLogFile())
             ->setCustomRecording(function($message) use ($logger) {
                 if ($this->logging)
                     $logger->writeToFile($message);

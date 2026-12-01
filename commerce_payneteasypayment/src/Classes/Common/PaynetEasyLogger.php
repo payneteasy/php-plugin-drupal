@@ -16,12 +16,17 @@ class PaynetEasyLogger
     /**
      * Context keys whose values must never be written to the log.
      */
-    const SENSITIVE_KEYS = ['credit_card_number', 'card_number', 'number', 'cvv2', 'cvv', 'security_code', 'control_key'];
+    const SENSITIVE_KEYS = [
+        'credit_card_number', 'card_number', 'number', 'cvv2', 'cvv', 'security_code', 'control_key',
+        // Customer personal data
+        'email', 'first_name', 'last_name', 'given_name', 'family_name', 'card_printed_name',
+        'address1', 'address_line1', 'city', 'locality', 'zip_code', 'postal_code', 'phone', 'ipaddress', '$address',
+    ];
 
     /**
      * @var string The path to the log file.
      */
-    private string $logFilePath;
+    private string $logFilePath = '';
 
     /**
      * @var array Options for customizing log messages.
@@ -68,18 +73,35 @@ class PaynetEasyLogger
     /**
      * Get the log directory, outside the web root.
      *
-     * Uses private://payneteasy when the private file system is configured,
-     * temporary://payneteasy otherwise.
+     * Only the private file system is used. Without it there is no safe place
+     * for the log, so nothing is logged.
      *
-     * @return string The log directory URI.
+     * @return string The log directory URI, or an empty string.
      */
     public static function getLogDirectory(): string
     {
-        $scheme = \Drupal::service('stream_wrapper_manager')->isValidScheme('private') ? 'private' : 'temporary';
-        $directory = $scheme . '://payneteasy';
-        \Drupal::service('file_system')->prepareDirectory($directory, FileSystemInterface::CREATE_DIRECTORY | FileSystemInterface::MODIFY_PERMISSIONS);
+        if (!\Drupal::service('stream_wrapper_manager')->isValidScheme('private')) {
+            return '';
+        }
+        $directory = 'private://payneteasy';
+        if (!\Drupal::service('file_system')->prepareDirectory($directory, FileSystemInterface::CREATE_DIRECTORY | FileSystemInterface::MODIFY_PERMISSIONS)) {
+            return '';
+        }
 
         return $directory;
+    }
+
+
+    /**
+     * The log file of the current day.
+     *
+     * @return string The log file URI, or an empty string when nothing can be logged.
+     */
+    public static function getLogFile(): string
+    {
+        $directory = self::getLogDirectory();
+
+        return $directory === '' ? '' : $directory . '/payneteasy-' . date('d-m-Y') . '.log';
     }
 
 
@@ -92,11 +114,11 @@ class PaynetEasyLogger
      */
     public function setLogFilePath(string $filePath = ''): self
     {
-        if (empty($filePath)) {
-            $filePath = self::getLogDirectory() . '/payneteasy.log';
-        }
+        // An empty path turns the file log off
         $this->logFilePath = $filePath;
-        $this->createLogDirectory();
+        if ($filePath !== '') {
+            $this->createLogDirectory();
+        }
 
         return $this;
     }
@@ -169,6 +191,10 @@ class PaynetEasyLogger
      */
     public function writeToFile(string $message)
     {
+        if ($this->logFilePath === '') {
+            // No log file: the message is skipped
+            return;
+        }
         $result = file_put_contents($this->logFilePath, $message . PHP_EOL, FILE_APPEND);
         if ($result === false) {
             throw new PaynetEasyException('Не удалось выполнить запись в файл логирования.');
@@ -277,8 +303,9 @@ class PaynetEasyLogger
     private function createLogDirectory(): void
     {
         $logDirectory = dirname($this->logFilePath);
-        if (!is_dir($logDirectory)) {
-            mkdir($logDirectory, 0777, true);
+        if (!is_dir($logDirectory) && !@mkdir($logDirectory, 0700, true) && !is_dir($logDirectory)) {
+            // No usable log directory: logging is skipped
+            $this->logFilePath = '';
         }
     }
 }
