@@ -41,7 +41,7 @@ class ReturnController {
         // Card payment: the server callback has its own address and no session.
         // It is answered at once, because the gateway may not follow a redirect.
         if ($onsite && $request->query->get('callback')) {
-            if (!$this->mayAskGateway($commerce_order, $request)) {
+            if (!$this->mayAskGateway($request)) {
                 return new Response('Too many requests', 429);
             }
             try {
@@ -69,7 +69,7 @@ class ReturnController {
             if ($payment_step->access()) {
                 return new RedirectResponse($payment_step->toString(), 303);
             }
-            if (!$this->mayAskGateway($commerce_order, $request)) {
+            if (!$this->mayAskGateway($request)) {
                 return $this->neutralPage();
             }
             try {
@@ -89,7 +89,7 @@ class ReturnController {
             return new RedirectResponse($checkout->toString(), 303);
         }
 
-        if ($gateway && $gateway->getPlugin() instanceof PaynetpaymentOffsite && $this->mayAskGateway($commerce_order, $request)) {
+        if ($gateway && $gateway->getPlugin() instanceof PaynetpaymentOffsite && $this->mayAskGateway($request)) {
             try {
                 $gateway->getPlugin()->onNotify(new Request(['client_orderid' => (string) $commerce_order->id()]));
             }
@@ -135,17 +135,20 @@ class ReturnController {
 
     /**
      * Limits the gateway requests that anyone can cause without a checkout
-     * session: per order and per client address.
+     * session, per client address. Called only right before a gateway request,
+     * so only gateway requests are counted.
+     *
+     * There is deliberately no per-order limit: an order number is easy to
+     * guess, and an outsider who used up a per-order counter would stop the
+     * real customer's return from reaching the gateway. The per-address limit
+     * still bounds what one client can cause.
      */
-    private function mayAskGateway(OrderInterface $order, Request $request): bool {
+    private function mayAskGateway(Request $request): bool {
         $flood = \Drupal::flood();
-        $byOrder = 'order:' . $order->id();
         $byClient = 'ip:' . $request->getClientIp();
-        if (!$flood->isAllowed('commerce_payneteasypayment.status', 20, 600, $byOrder)
-            || !$flood->isAllowed('commerce_payneteasypayment.status', 60, 600, $byClient)) {
+        if (!$flood->isAllowed('commerce_payneteasypayment.status', 60, 600, $byClient)) {
             return FALSE;
         }
-        $flood->register('commerce_payneteasypayment.status', 600, $byOrder);
         $flood->register('commerce_payneteasypayment.status', 600, $byClient);
         return TRUE;
     }

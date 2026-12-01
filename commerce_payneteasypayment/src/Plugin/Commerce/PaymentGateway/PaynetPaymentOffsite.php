@@ -42,7 +42,6 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
     private string $login;
     private string $control_key;
     private string $endpoint_id;
-    private bool $test_mode;
     private bool $logging;
     private string $live_url;
     private string $sandbox_url;
@@ -51,10 +50,6 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
     public function __construct(array $configuration, $plugin_id, $plugin_definition, EntityTypeManagerInterface $entity_type_manager, PaymentTypeManager $payment_type_manager, PaymentMethodTypeManager $payment_method_type_manager, TimeInterface $time)
     {
         parent::__construct($configuration, $plugin_id, $plugin_definition, $entity_type_manager, $payment_type_manager, $payment_method_type_manager, $time);
-
-        $this->test_mode = true;
-        if (isset($configuration['mode']) && $configuration['mode'] == 'live')
-            $this->test_mode = false;
 
         if (isset($configuration['logging']))
         $this->logging = $configuration['logging'] == '1' ? true : false;
@@ -88,6 +83,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
                 'control_key' => '',
                 'endpoint_id' => '',
                 'logging' => false,
+                'mode' => 'test',
                 'live_url' => '',
                 'sandbox_url' => '',
             ] + parent::defaultConfiguration();
@@ -139,6 +135,17 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             ]
         ];
 
+        $form['mode'] = [
+            '#title' => $this->t('Mode'),
+            '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
+            '#default_value' => $this->configuration['mode'] ?? 'test',
+            '#type' => 'select',
+            '#options' => [
+                'test' => $this->t('Test (sandbox)'),
+                'live' => $this->t('Live'),
+            ],
+        ];
+
         $form['live_url'] = [
             '#title' => $this->t('Gateway url (LIVE)'),
             '#description' => $this->t('https://gate.payneteasy.com/ etc.'),
@@ -158,6 +165,63 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
 
 
     /**
+     * Gateway url for the configured mode.
+     * A missing mode (sites configured before the setting existed) means test.
+     * @return string - the live url for live mode, the sandbox url otherwise
+     */
+    private function gatewayUrl(): string
+    {
+        return ($this->configuration['mode'] ?? 'test') === 'live'
+            ? (string) ($this->configuration['live_url'] ?? '')
+            : (string) ($this->configuration['sandbox_url'] ?? '');
+    }
+
+
+    /**
+     * Checks the gateway urls: the url of the selected mode is required, and
+     * every url that is given must be an https address with a host name.
+     * @param array $form - settings form array
+     * @param object $form_state - settings form state
+     * @return void
+     */
+    public function validateConfigurationForm(array &$form, FormStateInterface $form_state)
+    {
+        parent::validateConfigurationForm($form, $form_state);
+
+        $values = $form_state->getValue($form['#parents']) ?? [];
+        $live_mode = ($values['mode'] ?? 'test') === 'live';
+        foreach (['live_url', 'sandbox_url'] as $field) {
+            $selected = $field === 'live_url' ? $live_mode : !$live_mode;
+            $url = trim((string) ($values[$field] ?? ''));
+            if ($url === '') {
+                if ($selected) {
+                    $form_state->setErrorByName($field, $this->t('The gateway url of the selected mode is required.'));
+                }
+                continue;
+            }
+            if (!$this->isHttpsUrl($url)) {
+                $form_state->setErrorByName($field, $this->t('The gateway url must be an https:// address with a host name.'));
+            }
+        }
+    }
+
+
+    /**
+     * TRUE if the url uses https and has a valid host name.
+     * @param string $url - gateway url
+     * @return bool
+     */
+    private function isHttpsUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        return is_array($parts)
+            && strtolower($parts['scheme'] ?? '') === 'https'
+            && !empty($parts['host'])
+            && filter_var($parts['host'], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== FALSE;
+    }
+
+
+    /**
      * Saves the module settings.
      * @param array $form - settings form array
      * @param object $form_state - settings form state
@@ -173,6 +237,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             $this->configuration['control_key'] = $values['control_key'];
             $this->configuration['endpoint_id'] = $values['endpoint_id'];
             $this->configuration['logging'] = $values['logging'];
+            $this->configuration['mode'] = ($values['mode'] ?? 'test') === 'live' ? 'live' : 'test';
             $this->configuration['live_url'] = $values['live_url'];
             $this->configuration['sandbox_url'] = $values['sandbox_url'];
         }
@@ -350,6 +415,13 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
                 return $this->isPaidByPayments($order);
             }
 
+            // Without a gateway transaction id this approval cannot be told apart
+            // from an earlier one. Not a duplicate-safe case: when the order already
+            // has a payment that counts (or one in progress), no second payment is added.
+            if ($remoteId === '' && $this->hasCountingPayment($order)) {
+                return $this->isPaidByPayments($order);
+            }
+
             $paid    = new Price($amount, $currency);
             $balance = $order->getBalance();
 
@@ -374,6 +446,20 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         finally {
             $lock->release($lockName);
         }
+    }
+
+    /**
+     * TRUE if the order has a payment that is in progress or counts towards its total.
+     */
+    private function hasCountingPayment(OrderInterface $order): bool {
+        $payments = $this->entityTypeManager->getStorage('commerce_payment')->loadMultipleByOrder($order);
+        foreach ($payments as $payment) {
+            if (in_array($payment->getState()->getId(), ['authorization', 'completed', 'partially_refunded'], TRUE)) {
+                return TRUE;
+            }
+        }
+
+        return FALSE;
     }
 
     /**
@@ -431,9 +517,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         $query->range(0, 20);
         $attempts = $query->execute()->fetchCol() ?: [''];
 
-        $action_url = $this->live_url;
-        if ($this->test_mode)
-            $action_url = $this->sandbox_url;
+        $action_url = $this->gatewayUrl();
 
         $payment_storage = $this->entityTypeManager->getStorage('commerce_payment');
         $paynetApi = new PaynetApi();
@@ -465,7 +549,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             // Logging output
             $this->logger->debug(
                 __FUNCTION__ . ' > status - OUTPUT: ', [
-                'response' => $response
+                'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
             ]);
 
             // The gateway answers for any transaction id: use only answers for this order
@@ -536,7 +620,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         $this->logger = $logger
             ->setOption('showBacktrace', true)
             ->setOption('maskSensitiveData', true)
-            ->setLogFilePath(PaynetEasyLogger::getLogDirectory() . '/payneteasy-' . date('d-m-Y') . '.log')
+            ->setLogFilePath(PaynetEasyLogger::getLogFile())
             ->setCustomRecording(function($message) use ($logger) {
                 if ($this->logging)
                     $logger->writeToFile($message);
