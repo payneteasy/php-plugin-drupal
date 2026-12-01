@@ -30,6 +30,12 @@ function commerce_payneteasypayment_schema() {
                 'unsigned' => TRUE,
                 'not null' => TRUE,
             ],
+            'final_status' => [
+                'description' => 'Final status of a declined attempt: the gateway is not asked about it again',
+                'type' => 'varchar',
+                'length' => 16,
+                'not null' => FALSE,
+            ],
         ],
         'primary key' => ['id'],
         'indexes' => [
@@ -77,5 +83,16 @@ function commerce_payneteasypayment_update_10103() {
         ], ['primary key' => ['id']]);
         $schema->addIndex('payneteasy_payments', 'merchant_order_id', ['merchant_order_id'],
             commerce_payneteasypayment_schema()['payneteasy_payments']);
+    }
+}
+
+/**
+ * Store the final status of declined payment attempts.
+ */
+function commerce_payneteasypayment_update_10104() {
+    $schema = \Drupal::database()->schema();
+    if ($schema->tableExists('payneteasy_payments') && !$schema->fieldExists('payneteasy_payments', 'final_status')) {
+        $schema->addField('payneteasy_payments', 'final_status',
+            commerce_payneteasypayment_schema()['payneteasy_payments']['fields']['final_status']);
     }
 }

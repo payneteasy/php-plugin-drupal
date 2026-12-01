@@ -15,6 +15,7 @@ use Drupal\commerce_payment\PaymentTypeManager;
 use Drupal\commerce_price\Price;
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\commerce_payneteasypayment\Classes\Api\PaynetApi;
+use Drupal\commerce_payneteasypayment\Classes\Common\GatewayRequestLimit;
 use Drupal\commerce_payneteasypayment\Classes\Common\PaynetEasyLogger;
 use Drupal\commerce_payneteasypayment\Classes\Exception\PaynetEasyException;
 use Symfony\Component\HttpFoundation\Request;
@@ -39,6 +40,12 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
 {
+
+    /**
+     * Final statuses of a payment attempt that is not paid
+     */
+    const FINAL_DECLINED = ['declined', 'filtered', 'error'];
+
     private string $login;
     private string $control_key;
     private string $endpoint_id;
@@ -135,16 +142,21 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             ]
         ];
 
-        $form['mode'] = [
-            '#title' => $this->t('Mode'),
-            '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
-            '#default_value' => $this->configuration['mode'] ?? 'test',
-            '#type' => 'select',
-            '#options' => [
-                'test' => $this->t('Test (sandbox)'),
-                'live' => $this->t('Live'),
-            ],
-        ];
+        // Commerce has its own mode switch: it is kept, only explained
+        if (isset($form['mode'])) {
+            $form['mode']['#description'] = $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.');
+        } else {
+            $form['mode'] = [
+                '#title' => $this->t('Mode'),
+                '#description' => $this->t('Test sends requests to the SANDBOX gateway url, Live to the LIVE gateway url.'),
+                '#default_value' => $this->configuration['mode'] ?? 'test',
+                '#type' => 'select',
+                '#options' => [
+                    'test' => $this->t('Test (sandbox)'),
+                    'live' => $this->t('Live'),
+                ],
+            ];
+        }
 
         $form['live_url'] = [
             '#title' => $this->t('Gateway url (LIVE)'),
@@ -195,12 +207,12 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             $url = trim((string) ($values[$field] ?? ''));
             if ($url === '') {
                 if ($selected) {
-                    $form_state->setErrorByName($field, $this->t('The gateway url of the selected mode is required.'));
+                    $form_state->setError($form[$field], $this->t('The gateway url of the selected mode is required.'));
                 }
                 continue;
             }
             if (!$this->isHttpsUrl($url)) {
-                $form_state->setErrorByName($field, $this->t('The gateway url must be an https:// address with a host name.'));
+                $form_state->setError($form[$field], $this->t('The gateway url must be an https:// address with a host name.'));
             }
         }
     }
@@ -340,6 +352,28 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         if (!$order || $order->get('payment_gateway')->target_id != $this->parentEntity->id()) {
             return new Response('Unknown order', 404);
         }
+
+        // Anyone can call this address: only a notification signed by the gateway
+        // is not limited per address.
+        if (!GatewayRequestLimit::isSignedByGateway($request, $orderId, (string) ($this->configuration['control_key'] ?? ''))
+            && !GatewayRequestLimit::mayAskGateway($request)) {
+            return new Response('Too many requests', 429);
+        }
+
+        return $this->updateFromGateway($order);
+    }
+
+    /**
+     * Asks the gateway for the status of the order and records an approved payment.
+     * Nothing from the request is used.
+     *
+     * @param \Drupal\commerce_order\Entity\OrderInterface $order
+     * @return \Symfony\Component\HttpFoundation\Response
+     */
+    public function updateFromGateway(OrderInterface $order)
+    {
+        $this->setPayneteasyLogger();
+
         if ($order->isPaid()) {
             // Paid in full (e.g. by an earlier partial payment and this one):
             // make sure the order is placed even if the customer never returns.
@@ -501,6 +535,18 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
     }
 
     /**
+     * TRUE once the update that stores the final status of attempts has run.
+     */
+    private function hasFinalStatusColumn(): bool
+    {
+        static $exists = NULL;
+        if ($exists === NULL) {
+            $exists = \Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status');
+        }
+        return $exists;
+    }
+
+    /**
      * Gets the order status from the Paynet API.
      * @param string $orderId - order ID
      * @return array
@@ -510,12 +556,19 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         // All attempts of the order, newest first (the customer may pay in an older tab).
         // Preferred: an approved attempt not recorded yet, then a processing one,
         // then an approved one already recorded, otherwise the latest attempt.
+        // An attempt the gateway has already declined does not change any more:
+        // its stored status is used and the gateway is not asked again.
+        $hasFinalStatus = $this->hasFinalStatusColumn();
         $query = \Drupal::database()->select('payneteasy_payments', 'pp');
+        $query->addField('pp', 'id');
         $query->addField('pp', 'paynet_order_id');
+        if ($hasFinalStatus) {
+            $query->addField('pp', 'final_status');
+        }
         $query->condition('pp.merchant_order_id', $orderId);
         $query->orderBy('pp.id', 'DESC');
         $query->range(0, 20);
-        $attempts = $query->execute()->fetchCol() ?: [''];
+        $attempts = $query->execute()->fetchAll() ?: [(object) ['id' => 0, 'paynet_order_id' => '', 'final_status' => NULL]];
 
         $action_url = $this->gatewayUrl();
 
@@ -523,7 +576,19 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         $paynetApi = new PaynetApi();
         $latest = $processing = $recorded = NULL;
 
-        foreach ($attempts as $paynetOrderId) {
+        foreach ($attempts as $attempt) {
+            $paynetOrderId = (string) $attempt->paynet_order_id;
+            $finalStatus = trim((string) ($attempt->final_status ?? ''));
+            if (in_array($finalStatus, self::FINAL_DECLINED, TRUE)) {
+                $latest = $latest ?? [
+                    'type' => 'status-response',
+                    'status' => $finalStatus,
+                    'paynet-order-id' => $paynetOrderId,
+                    'merchant-order-id' => (string) $orderId,
+                ];
+                continue;
+            }
+
             $data = [
                 'login' => $this->login,
                 'client_orderid' => $orderId,
@@ -558,6 +623,19 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             }
 
             $status = trim((string) ($response['status'] ?? ''));
+
+            // Only a declined sale of this order: a declined refund leaves the sale paid
+            if ($hasFinalStatus && (int) $attempt->id > 0 && in_array($status, self::FINAL_DECLINED, TRUE)
+                && trim((string) ($response['type'] ?? '')) === 'status-response'
+                && trim((string) ($response['merchant-order-id'] ?? '')) === (string) $orderId
+                && trim((string) ($response['paynet-order-id'] ?? '')) === $paynetOrderId
+                && in_array(strtolower(trim((string) ($response['transaction-type'] ?? ''))), ['', 'sale'], TRUE)) {
+                \Drupal::database()->update('payneteasy_payments')
+                    ->fields(['final_status' => $status])
+                    ->condition('id', (int) $attempt->id)
+                    ->execute();
+            }
+
             if ($status === 'approved') {
                 $isRecorded = $payment_storage->loadByProperties([
                     'order_id' => $orderId,
