@@ -397,14 +397,13 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
             throw new PaymentGatewayException('PaynetEasy payment for order ' . $orderId . ' is still processing.');
         } elseif ($remoteStatus == 'approved') {
-            // The gateway amount must match the payment: the order may have been
-            // changed after the sale was sent.
-            $amount   = trim((string) ($status['amount'] ?? ''));
-            $currency = strtoupper(trim((string) ($status['currency'] ?? '')));
-            if (!preg_match('/^\d+(\.\d{1,2})?$/', $amount) || !preg_match('/^[A-Z]{3}$/', $currency)
-                || !(new Price($amount, $currency))->equals($payment->getAmount())) {
-                $this->logger->error('Order ' . $orderId . ': paid amount does not match the order total');
-                throw new PaymentGatewayException('The paid amount does not match the order total. Please contact the store.');
+            // The card is charged when it is entered, so the order may have been
+            // changed after the sale was sent: the money taken is recorded as it is,
+            // and the customer pays the rest if the order costs more now.
+            $paid = $this->approvedPrice($status, $order);
+            if (!$paid) {
+                $this->logger->error('Order ' . $orderId . ': the gateway answer does not match the order');
+                throw new PaymentGatewayException('The paid amount does not match the order. Please contact the store.');
             }
             // The server callback may record this transaction at the same time:
             // the check and the save run under the lock it uses.
@@ -419,20 +418,32 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 }
             }
             $remoteId = trim((string) ($status['paynet-order-id'] ?? ''));
-            if ($remoteId !== '' && $this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
-                'order_id' => $orderId,
-                'remote_id' => $remoteId,
-            ])) {
-                $lock->release($lockName);
-                return;
-            }
             try {
-                $payment->setState('completed');
-                $payment->setRemoteId($status['paynet-order-id']);
-                $payment->setAvsResponseCode('A');
-                $payment->save();
+                // The server callback may have recorded this sale already
+                if (!$this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
+                    'order_id' => $orderId,
+                    'remote_id' => $remoteId,
+                ])) {
+                    $payment->setAmount($paid);
+                    $payment->setState('completed');
+                    $payment->setRemoteId($remoteId);
+                    $payment->setAvsResponseCode('A');
+                    $payment->save();
+                }
+                $due = $this->amountDue($order);
             } finally {
                 $lock->release($lockName);
+            }
+            if ($due->isPositive()) {
+                $this->logger->error('Order ' . $orderId . ': the order total changed after the card was charged, ' . $due->getNumber() . ' ' . $due->getCurrencyCode() . ' is still due');
+                \Drupal::messenger()->addWarning($this->t('The order total changed after your card was charged. The payment of @paid is recorded; please pay the remaining @due.', [
+                    '@paid' => $paid->getNumber() . ' ' . $paid->getCurrencyCode(),
+                    '@due' => $due->getNumber() . ' ' . $due->getCurrencyCode(),
+                ]));
+                throw new PaymentGatewayException('Order ' . $orderId . ' is paid in part.');
+            }
+            if ($due->isNegative()) {
+                $this->logger->error('Order ' . $orderId . ': paid more than the order total, the difference is ' . $due->multiply('-1')->getNumber() . ' ' . $due->getCurrencyCode());
             }
             return;
         } elseif (in_array($remoteStatus, ['declined', 'filtered'], true)) {
@@ -676,20 +687,17 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         } catch (\Throwable $e) {
             return;
         }
-        if (trim((string) ($status['status'] ?? '')) !== 'approved'
-            || (isset($status['merchant-order-id']) && trim((string) $status['merchant-order-id']) !== $orderId)) {
+        if (trim((string) ($status['status'] ?? '')) !== 'approved') {
             return;
         }
-
-        $amount   = trim((string) ($status['amount'] ?? ''));
-        $currency = strtoupper(trim((string) ($status['currency'] ?? '')));
-        $remoteId = trim((string) ($status['paynet-order-id'] ?? ''));
-        $balance  = $order->getBalance();
-        if ($remoteId === '' || !$balance || !preg_match('/^\d+(\.\d{1,2})?$/', $amount) || !preg_match('/^[A-Z]{3}$/', $currency)
-            || !(new Price($amount, $currency))->equals($balance)) {
-            $this->logger->error('Order ' . $orderId . ': paid amount does not match the order total');
+        // The money taken is recorded even if the order was changed after the
+        // card was charged; the order is placed only when it is paid in full.
+        $paid = $this->approvedPrice($status, $order);
+        if (!$paid) {
+            $this->logger->error('Order ' . $orderId . ': the gateway answer does not match the order');
             return;
         }
+        $remoteId = trim((string) $status['paynet-order-id']);
 
         // The customer return and the server callback may come together
         $lock = \Drupal::lock();
@@ -705,7 +713,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             if (!$storage->loadByProperties(['order_id' => $orderId, 'remote_id' => $remoteId])) {
                 $storage->create([
                     'state' => 'completed',
-                    'amount' => new Price($amount, $currency),
+                    'amount' => $paid,
                     'payment_gateway' => $this->parentEntity->id(),
                     'payment_method' => $order->get('payment_method')->target_id,
                     'order_id' => $orderId,
@@ -715,6 +723,15 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             }
 
             $order = $this->entityTypeManager->getStorage('commerce_order')->loadUnchanged($orderId);
+            $due = $this->amountDue($order);
+            if ($due->isPositive()) {
+                // The customer pays the rest in checkout
+                $this->logger->error('Order ' . $orderId . ': the order total changed after the card was charged, ' . $due->getNumber() . ' ' . $due->getCurrencyCode() . ' is still due');
+                return;
+            }
+            if ($due->isNegative()) {
+                $this->logger->error('Order ' . $orderId . ': paid more than the order total, the difference is ' . $due->multiply('-1')->getNumber() . ' ' . $due->getCurrencyCode());
+            }
             $state = $order->getState();
             if ($state->getId() === 'draft' && in_array('place', array_keys($state->getTransitions()), TRUE)) {
                 $state->applyTransitionById('place');
@@ -726,6 +743,41 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         } finally {
             $lock->release($lockName);
         }
+    }
+
+    /**
+     * The amount of an approved status answer, or NULL if the answer is not
+     * for this order: another order id, no gateway id, a bad amount or another
+     * currency than the order.
+     */
+    private function approvedPrice(array $status, OrderInterface $order): ?Price
+    {
+        $amount   = trim((string) ($status['amount'] ?? ''));
+        $currency = strtoupper(trim((string) ($status['currency'] ?? '')));
+        $total    = $order->getTotalPrice();
+        if (trim((string) ($status['merchant-order-id'] ?? '')) !== (string) $order->id()
+            || trim((string) ($status['paynet-order-id'] ?? '')) === ''
+            || !$total || $currency !== $total->getCurrencyCode()
+            || !preg_match('/^\d+(\.\d{1,2})?$/', $amount) || (float) $amount <= 0) {
+            return NULL;
+        }
+        return new Price($amount, $currency);
+    }
+
+    /**
+     * What is still due for the order, counted from the saved payments: the
+     * order field with the paid total is updated only at the end of a request.
+     */
+    private function amountDue(OrderInterface $order): Price
+    {
+        $due = $order->getTotalPrice();
+        $payments = $this->entityTypeManager->getStorage('commerce_payment')->loadByProperties(['order_id' => $order->id()]);
+        foreach ($payments as $payment) {
+            if (in_array($payment->getState()->getId(), ['completed', 'partially_refunded', 'refunded'], TRUE) && $payment->getBalance()) {
+                $due = $due->subtract($payment->getBalance());
+            }
+        }
+        return $due;
     }
 
     /**
