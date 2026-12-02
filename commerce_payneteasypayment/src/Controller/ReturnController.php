@@ -43,11 +43,14 @@ class ReturnController {
         // It is answered at once, because the gateway may not follow a redirect.
         // A notification signed by the gateway is not limited per address.
         if ($onsite && $request->query->get('callback')) {
-            if (!$onsite->isSignedCallback($request, $commerce_order) && !$this->mayAskGateway($request)) {
+            $signed = $onsite->isSignedCallback($request, $commerce_order);
+            if (!$signed && !$this->mayAskGateway($request)) {
                 return new Response('Too many requests', 429);
             }
             try {
-                $onsite->completeFromGateway($commerce_order);
+                // Only a signed notification may bring the gateway id of a sale whose answer was lost
+                $orderid = $request->get('orderid');
+                $onsite->completeFromGateway($commerce_order, $signed && is_scalar($orderid) ? trim((string) $orderid) : NULL);
             }
             catch (\Throwable $e) {
                 return new Response('error', 503);

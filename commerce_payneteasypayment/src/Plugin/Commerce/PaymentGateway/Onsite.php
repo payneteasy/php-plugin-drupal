@@ -46,6 +46,11 @@ use Symfony\Component\HttpFoundation\Request;
  */
 class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
 {
+    /**
+     * Status of a sale without an answer from the gateway: it may have been made.
+     */
+    const STATUS_UNKNOWN = 'unknown';
+
     private string $login;
     private string $control_key;
     private string $endpoint_id;
@@ -396,6 +401,9 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             }
             \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
             throw new PaymentGatewayException('PaynetEasy payment for order ' . $orderId . ' is still processing.');
+        } elseif ($remoteStatus == self::STATUS_UNKNOWN) {
+            \Drupal::messenger()->addWarning($this->unknownResultMessage());
+            throw new PaymentGatewayException('The result of the PaynetEasy payment for order ' . $orderId . ' is not known.');
         } elseif ($remoteStatus == 'approved') {
             // The card is charged when it is entered, so the order may have been
             // changed after the sale was sent: the money taken is recorded as it is,
@@ -593,12 +601,23 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
                 throw new PaymentGatewayException('PaynetEasy payment for order ' . $order->id() . ' is still processing.');
             }
+            if ($previous === self::STATUS_UNKNOWN) {
+                \Drupal::messenger()->addWarning($this->unknownResultMessage());
+                throw new PaymentGatewayException('The result of the PaynetEasy payment for order ' . $order->id() . ' is not known.');
+            }
 
             try {
                 $response = $this->getPaynetPayment($order, $address, $payment_details);
             } catch (PaynetEasyException $e) {
-                $this->logger->error('Sale request failed for order ' . $order->id() . ': ' . $e->getMessage());
-                throw new PaymentGatewayException('The payment could not be processed. Please try again or use another payment method.');
+                // No answer from the gateway: the sale may have been made. The attempt
+                // is kept without a gateway id, so no new sale is sent for the order;
+                // a signed gateway notification can still bring the id.
+                \Drupal::database()->insert('payneteasy_payments')
+                    ->fields(['merchant_order_id' => (int) $order->id(), 'paynet_order_id' => 0])
+                    ->execute();
+                $this->logger->error('Sale request failed for order ' . $order->id() . ', the result is not known: ' . $e->getMessage());
+                \Drupal::messenger()->addWarning($this->unknownResultMessage());
+                throw new PaymentGatewayException('The result of the PaynetEasy payment for order ' . $order->id() . ' is not known.');
             }
         } finally {
             $lock->release($lockName);
@@ -613,36 +632,142 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     }
 
     /**
-     * Status of the latest sale of the order if it is in progress, or approved
-     * and not recorded as a payment yet; an empty string otherwise.
+     * Status of the sales of the order that blocks a new sale: "approved" (not
+     * recorded as a payment yet), "processing", or "unknown" (no answer to a
+     * sale, or the gateway could not be asked); an empty string otherwise.
      */
     private function getUnfinishedAttemptStatus(OrderInterface $order): string
     {
-        $orderId = (string) $order->id();
-        $known = \Drupal::database()->select('payneteasy_payments', 'pp')
-            ->fields('pp', ['paynet_order_id'])
-            ->condition('pp.merchant_order_id', $orderId)
-            ->range(0, 1)->execute()->fetchField();
-        if (!$known) {
-            return '';
-        }
         try {
-            $status = $this->getPaymentStatus($orderId);
+            $status = $this->getOrderStatus((string) $order->id());
         } catch (\Throwable $e) {
-            return '';
+            // The previous attempts could not be checked: no new sale now
+            return self::STATUS_UNKNOWN;
         }
         $state = trim((string) ($status['status'] ?? ''));
-        if ($state === 'processing') {
+        if (in_array($state, ['processing', self::STATUS_UNKNOWN], TRUE)) {
             return $state;
         }
-        $remoteId = trim((string) ($status['paynet-order-id'] ?? ''));
-        if ($state === 'approved' && $remoteId !== '' && !$this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
-            'order_id' => $orderId,
-            'remote_id' => $remoteId,
-        ])) {
+        if ($state === 'approved' && !in_array(trim((string) ($status['paynet-order-id'] ?? '')), $this->recordedRemoteIds((string) $order->id()), TRUE)) {
             return $state;
         }
         return '';
+    }
+
+    /**
+     * Status of the order from all its sale attempts, newest first: an approved
+     * sale not recorded as a payment yet wins, then a sale in progress, then an
+     * attempt without an answer to the sale ("unknown"), then the latest answer.
+     *
+     * @throws \Drupal\commerce_payneteasypayment\Classes\Exception\PaynetEasyException
+     *   when an attempt could not be checked and no unrecorded approved sale was found
+     */
+    private function getOrderStatus(string $orderId): array
+    {
+        $ids = \Drupal::database()->select('payneteasy_payments', 'pp')
+            ->fields('pp', ['paynet_order_id'])
+            ->condition('pp.merchant_order_id', $orderId)
+            ->orderBy('pp.id', 'DESC')
+            ->range(0, 20)
+            ->execute()->fetchCol();
+        $recorded = $this->recordedRemoteIds($orderId);
+
+        $processing = $latest = $failed = NULL;
+        $unknown = FALSE;
+        foreach ($ids as $id) {
+            $id = (string) $id;
+            if ($id === '0') {
+                $unknown = TRUE;
+                continue;
+            }
+            try {
+                $status = $this->getPaymentStatus($orderId, $id);
+            } catch (PaynetEasyException $e) {
+                $failed = $failed ?? $e;
+                continue;
+            }
+            // The gateway answers for any id: only an answer about this sale of this order counts
+            if (trim((string) ($status['merchant-order-id'] ?? '')) !== $orderId
+                || trim((string) ($status['paynet-order-id'] ?? '')) !== $id) {
+                continue;
+            }
+            $state = trim((string) ($status['status'] ?? ''));
+            if ($state === 'approved' && !in_array($id, $recorded, TRUE)) {
+                return $status;
+            }
+            if ($state === 'processing' && $processing === NULL) {
+                $processing = $status;
+            }
+            $latest = $latest ?? $status;
+        }
+
+        if ($failed) {
+            throw $failed;
+        }
+        if ($processing) {
+            return $processing;
+        }
+        if ($unknown) {
+            return ['status' => self::STATUS_UNKNOWN];
+        }
+        return $latest ?? [];
+    }
+
+    /**
+     * Gateway ids of the payments recorded for the order.
+     */
+    private function recordedRemoteIds(string $orderId): array
+    {
+        $ids = [];
+        foreach ($this->entityTypeManager->getStorage('commerce_payment')->loadByProperties(['order_id' => $orderId]) as $payment) {
+            $ids[] = (string) $payment->getRemoteId();
+        }
+        return $ids;
+    }
+
+    /**
+     * Takes the gateway id from a signed gateway notification for a sale whose
+     * answer was lost, after the gateway confirms the id belongs to this order.
+     */
+    private function adoptCallbackAttempt(string $orderId, string $paynetOrderId): void
+    {
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
+            return;
+        }
+        $db = \Drupal::database();
+        $marker = $db->select('payneteasy_payments', 'pp')
+            ->fields('pp', ['id'])
+            ->condition('pp.merchant_order_id', $orderId)
+            ->condition('pp.paynet_order_id', 0)
+            ->orderBy('pp.id', 'DESC')
+            ->range(0, 1)
+            ->execute()->fetchField();
+        $known = $db->select('payneteasy_payments', 'pp')
+            ->fields('pp', ['id'])
+            ->condition('pp.merchant_order_id', $orderId)
+            ->condition('pp.paynet_order_id', $paynetOrderId)
+            ->range(0, 1)
+            ->execute()->fetchField();
+        if (!$marker || $known) {
+            return;
+        }
+        $status = $this->getPaymentStatus($orderId, $paynetOrderId);
+        if (trim((string) ($status['merchant-order-id'] ?? '')) === $orderId
+            && trim((string) ($status['paynet-order-id'] ?? '')) === $paynetOrderId) {
+            $db->update('payneteasy_payments')
+                ->fields(['paynet_order_id' => $paynetOrderId])
+                ->condition('id', $marker)
+                ->execute();
+            $this->logger->debug('Order ' . $orderId . ': the gateway id of the sale without an answer is taken from the notification');
+        }
+    }
+
+    /**
+     * The customer message for a sale whose result is not known.
+     */
+    private function unknownResultMessage()
+    {
+        return $this->t('The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.');
     }
 
     /**
@@ -672,8 +797,10 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      * for the server callback and for a customer who came back in another browser.
      *
      * Nothing from the request is used: the status is asked from the gateway.
+     * Only the gateway id of a signed notification ($callbackId) is taken for a
+     * sale whose answer was lost, after the gateway confirms it.
      */
-    public function completeFromGateway(OrderInterface $order): void
+    public function completeFromGateway(OrderInterface $order, ?string $callbackId = NULL): void
     {
         $this->setPayneteasyLogger();
         $this->logger->setOption('additionalCommonText', 'completeFromGateway-' . rand(1111, 9999));
@@ -681,6 +808,9 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
 
         if ($order->getState()->getId() !== 'draft' || $order->get('payment_gateway')->target_id != $this->parentEntity->id()) {
             return;
+        }
+        if ($callbackId !== NULL) {
+            $this->adoptCallbackAttempt($orderId, $callbackId);
         }
         // A failed status request is passed on: the server callback is then
         // answered with an error, so the gateway may send it again.
@@ -838,13 +968,8 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     private function getPaymentStatus(string $orderId, ?string $paynetOrderId = NULL): array
     {
         if ($paynetOrderId === NULL) {
-            // The latest attempt: the one this payment has just sent
-            $query = \Drupal::database()->select('payneteasy_payments', 'pp');
-            $query->addField('pp', 'paynet_order_id');
-            $query->condition('pp.merchant_order_id', $orderId);
-            $query->orderBy('pp.id', 'DESC');
-            $query->range(0, 1);
-            $paynetOrderId = $query->execute()->fetchField();
+            // The order as a whole: all its attempts are checked
+            return $this->getOrderStatus($orderId);
         }
 
         $data = [
