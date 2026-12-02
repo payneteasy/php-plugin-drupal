@@ -115,12 +115,16 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             '#required' => true,
         ];
 
+        // The saved key is never sent to the page: an empty field keeps it
+        $keySaved = (string) ($this->configuration['control_key'] ?? '') !== '';
         $form['control_key'] = [
             '#title' => $this->t('Control Key'),
-            '#description' => $this->t('Merchant Control key is required to call the API.'),
-            '#default_value' => $this->configuration['control_key'],
-            '#type' => 'textfield',
-            '#required' => true,
+            '#description' => $keySaved
+                ? $this->t('Merchant Control key is required to call the API. A key is saved: leave the field empty to keep it.')
+                : $this->t('Merchant Control key is required to call the API.'),
+            '#type' => 'password',
+            '#required' => !$keySaved,
+            '#attributes' => ['autocomplete' => 'new-password'],
         ];
 
         $form['endpoint_id'] = [
@@ -246,7 +250,10 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         if (!$form_state->getErrors()) {
             $values = $form_state->getValue($form['#parents']);
             $this->configuration['login'] = $values['login'];
-            $this->configuration['control_key'] = $values['control_key'];
+            // An empty field keeps the saved key
+            if (trim((string) $values['control_key']) !== '') {
+                $this->configuration['control_key'] = trim((string) $values['control_key']);
+            }
             $this->configuration['endpoint_id'] = $values['endpoint_id'];
             $this->configuration['logging'] = $values['logging'];
             $this->configuration['mode'] = ($values['mode'] ?? 'test') === 'live' ? 'live' : 'test';
