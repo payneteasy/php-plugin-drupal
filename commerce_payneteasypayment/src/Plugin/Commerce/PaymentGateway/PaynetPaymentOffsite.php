@@ -295,7 +295,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         } catch (PaynetEasyException $e) {
             throw new PaymentGatewayException('PaynetEasy status request failed for order ' . $order->id() . '.');
         }
-        if (isset($remote_state['merchant-order-id']) && (string) $remote_state['merchant-order-id'] !== (string) $order->id()) {
+        if ($remote_state && trim((string) ($remote_state['merchant-order-id'] ?? '')) !== (string) $order->id()) {
             throw new PaymentGatewayException('PaynetEasy status does not match order ' . $order->id() . '.');
         }
         $payment_storage = $this->entityTypeManager->getStorage('commerce_payment');
@@ -388,7 +388,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             $this->logger->error('Status request failed for order ' . $order->id() . ': ' . $e->getMessage());
             return new Response('Status request failed', 503);
         }
-        if (isset($remote_state['merchant-order-id']) && (string) $remote_state['merchant-order-id'] !== (string) $order->id()) {
+        if ($remote_state && trim((string) ($remote_state['merchant-order-id'] ?? '')) !== (string) $order->id()) {
             return new Response('Order mismatch', 409);
         }
 
@@ -551,6 +551,30 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
      * @param string $orderId - order ID
      * @return array
      */
+    /**
+     * Status of the earlier payment forms of the order that blocks a new form:
+     * "approved" (paid, not recorded yet) or "unknown" (the gateway could not be
+     * asked); an empty string otherwise.
+     */
+    public function earlierAttemptStatus(OrderInterface $order): string
+    {
+        $this->setPayneteasyLogger();
+        try {
+            $status = $this->getPaymentStatus((string) $order->id());
+        } catch (\Throwable $e) {
+            $this->logger->error('Status request failed for order ' . $order->id() . ': ' . $e->getMessage());
+            return 'unknown';
+        }
+        if (trim((string) ($status['status'] ?? '')) === 'approved'
+            && !$this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
+                'order_id' => $order->id(),
+                'remote_id' => trim((string) ($status['paynet-order-id'] ?? '')),
+            ])) {
+            return 'approved';
+        }
+        return '';
+    }
+
     private function getPaymentStatus(string $orderId): array
     {
         // All attempts of the order, newest first (the customer may pay in an older tab).
@@ -568,7 +592,10 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         $query->condition('pp.merchant_order_id', $orderId);
         $query->orderBy('pp.id', 'DESC');
         $query->range(0, 20);
-        $attempts = $query->execute()->fetchAll() ?: [(object) ['id' => 0, 'paynet_order_id' => '', 'final_status' => NULL]];
+        // Without an attempt there is nothing to ask: a status request without the
+        // gateway id is answered by the merchant order number, which may belong to
+        // a transaction of another shop or of an earlier database
+        $attempts = $query->execute()->fetchAll();
 
         $action_url = $this->gatewayUrl();
 
@@ -617,8 +644,10 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
                 'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
             ]);
 
-            // The gateway answers for any transaction id: use only answers for this order
-            if (isset($response['merchant-order-id']) && trim((string) $response['merchant-order-id']) !== (string) $orderId) {
+            // The gateway answers for any transaction id: use only answers about this
+            // attempt of this order
+            if (trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $orderId
+                || trim((string) ($response['paynet-order-id'] ?? '')) !== $paynetOrderId) {
                 continue;
             }
 
