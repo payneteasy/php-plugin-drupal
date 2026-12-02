@@ -40,7 +40,10 @@ class PaynetApi
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_SSL_VERIFYPEER => 1,
             CURLOPT_POST           => 1,
-            CURLOPT_RETURNTRANSFER => 1
+            CURLOPT_RETURNTRANSFER => 1,
+            // A request must end before the order lock (30 s) expires
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT        => 25,
         ));
 
         // Only https: a gateway url saved before the settings required https is not used over http
