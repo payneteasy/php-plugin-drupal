@@ -682,11 +682,9 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         if ($order->getState()->getId() !== 'draft' || $order->get('payment_gateway')->target_id != $this->parentEntity->id()) {
             return;
         }
-        try {
-            $status = $this->getPaymentStatus($orderId);
-        } catch (\Throwable $e) {
-            return;
-        }
+        // A failed status request is passed on: the server callback is then
+        // answered with an error, so the gateway may send it again.
+        $status = $this->getPaymentStatus($orderId);
         if (trim((string) ($status['status'] ?? '')) !== 'approved') {
             return;
         }
