@@ -50,7 +50,17 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             if (isset($configuration['mode']) && $configuration['mode'] == 'live')
                 $this->test_mode = false;
 
-            $redirectUrl = $this->getPaymentUrl($form);
+            // An earlier form may be paid already, with the result not recorded
+            // yet: the customer goes to the return address, which records it.
+            // While the earlier forms cannot be checked, no new form is made.
+            $prior = $plugin->earlierAttemptStatus($order);
+            if ($prior === 'unknown') {
+                \Drupal::messenger()->addError(t('The payment cannot be checked now. Please try again later.'));
+                return $form;
+            }
+            $redirectUrl = $prior === 'approved'
+                ? ['redirect-url' => \Drupal\Core\Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString()]
+                : $this->getPaymentUrl($form);
         } catch (\Exception $e) {
             // Handle exception and log error
             $context = [
