@@ -51,6 +51,12 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      */
     const STATUS_UNKNOWN = 'unknown';
 
+    /**
+     * Remote state prefix of a payment whose refund the gateway has accepted
+     * but not confirmed yet; the amount and currency follow it.
+     */
+    const REFUND_PENDING = 'refund_pending:';
+
     private string $login;
     private string $control_key;
     private string $endpoint_id;
@@ -470,11 +476,53 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         $this->setPayneteasyLogger();
         $this->logger->setOption('additionalCommonText', 'refundPayment-' . rand(1111, 9999));
         $this->assertPaymentState($payment, ['completed', 'partially_refunded']);
-        // If not specified, refund the entire amount.
-        $amount = $amount ?: $payment->getAmount();
-        $this->assertRefundAmount($payment, $amount);
+
+        // A double submit of the refund form must not send two refunds
+        $lock = \Drupal::lock();
+        $lockName = 'commerce_payneteasypayment:refund:' . $payment->id();
+        if (!$lock->acquire($lockName, 60.0)) {
+            throw new PaymentGatewayException('A refund of this payment is being sent. Please wait and check the payment.');
+        }
+        try {
+            $this->sendRefund($payment, $amount);
+        } finally {
+            $lock->release($lockName);
+        }
+    }
+
+    /**
+     * Sends a refund under the refund lock of the payment.
+     *
+     * Only an approved reversal is a completed refund. A refund the gateway has
+     * accepted but not confirmed yet is kept as pending on the payment: it is
+     * not recorded, and no new refund is sent until its result is known.
+     */
+    private function sendRefund(PaymentInterface $payment, ?Price $amount): void
+    {
         $orderId = (string) $payment->getOrderId();
         $remoteId = (string) $payment->getRemoteId();
+
+        $pending = $this->pendingRefund($payment);
+        if ($pending) {
+            $result = $this->refundResult($orderId, $remoteId, 1);
+            if ($result === 'approved') {
+                $this->recordRefund($payment, $pending);
+                \Drupal::messenger()->addWarning($this->t('The earlier refund of @amount is confirmed by PaynetEasy and recorded now. Check the payment before refunding again.', [
+                    '@amount' => $pending->getNumber() . ' ' . $pending->getCurrencyCode(),
+                ]));
+                return;
+            }
+            if ($result === '') {
+                throw new PaymentGatewayException('The earlier refund of ' . $pending->getNumber() . ' ' . $pending->getCurrencyCode() . ' is not confirmed by PaynetEasy yet. Please try again later.');
+            }
+            // The earlier refund was declined: a new one may be sent
+            $payment->setRemoteState('approved');
+            $payment->save();
+        }
+
+        // If not specified, refund the entire amount.
+        $amount = $amount ?: $payment->getBalance();
+        $this->assertRefundAmount($payment, $amount);
         $value = number_format((float) $amount->getNumber(), 2, '.', '');
         $currency = $amount->getCurrencyCode();
 
@@ -508,40 +556,83 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         }
 
         // The refund is processed asynchronously: wait briefly for the final answer.
-        $final = '';
-        for ($i = 0; $i < 5; $i++) {
-            try {
-                $status = $this->getPaymentStatus($orderId, $remoteId);
-            } catch (PaynetEasyException $e) {
-                break;
-            }
-            $final = trim($status['status'] ?? '');
-            if ($final !== 'processing') {
-                break;
-            }
-            sleep(1);
+        $result = $this->refundResult($orderId, $remoteId, 5);
+        if ($result === 'declined') {
+            $this->logger->error('Refund declined for order ' . $orderId);
+            throw new PaymentGatewayException('PaynetEasy declined the refund.');
         }
-        if (in_array($final, ['declined', 'error', 'filtered'], TRUE)) {
-            $this->logger->error('Refund declined for order ' . $orderId . ': ' . trim($status['error-message'] ?? ''));
-            throw new PaymentGatewayException('PaynetEasy declined the refund: ' . trim($status['error-message'] ?? $final));
-        }
-        if ($final !== 'approved') {
-            // The gateway accepted the request, so the refund is recorded: a second
-            // attempt would send a second refund. The final result is not known yet.
-            $this->logger->error('Refund for order ' . $orderId . ' is not confirmed yet, status: ' . ($final !== '' ? $final : 'unknown'));
-            \Drupal::messenger()->addWarning($this->t('PaynetEasy accepted the refund but has not confirmed it yet. Check its final status in the PaynetEasy account before refunding again.'));
+        if ($result !== 'approved') {
+            // The gateway accepted the request: the refund is kept as pending, not
+            // recorded. A second refund is not sent while its result is not known.
+            $this->logger->error('Refund for order ' . $orderId . ' is not confirmed yet');
+            $payment->setRemoteState(self::REFUND_PENDING . $value . ' ' . $currency);
+            $payment->save();
+            \Drupal::messenger()->addWarning($this->t('PaynetEasy accepted the refund but has not confirmed it yet. It is recorded when confirmed: use Refund on this payment again later to check it; no second refund is sent before that.'));
+            return;
         }
 
-        $old_refunded_amount = $payment->getRefundedAmount();
-        $new_refunded_amount = $old_refunded_amount->add($amount);
+        $this->recordRefund($payment, $amount);
+    }
+
+    /**
+     * Records a confirmed refund on the payment and clears a pending one.
+     */
+    private function recordRefund(PaymentInterface $payment, Price $amount): void
+    {
+        $new_refunded_amount = $payment->getRefundedAmount()->add($amount);
         if ($new_refunded_amount->lessThan($payment->getAmount())) {
             $payment->setState('partially_refunded');
         } else {
             $payment->setState('refunded');
         }
-
         $payment->setRefundedAmount($new_refunded_amount);
+        $payment->setRemoteState('approved');
         $payment->save();
+    }
+
+    /**
+     * The refund of the payment the gateway has accepted but not confirmed yet.
+     */
+    private function pendingRefund(PaymentInterface $payment): ?Price
+    {
+        $state = (string) $payment->getRemoteState();
+        if (strpos($state, self::REFUND_PENDING) !== 0
+            || !preg_match('/^(\d+(?:\.\d{1,2})?) ([A-Z]{3})$/', substr($state, strlen(self::REFUND_PENDING)), $m)) {
+            return NULL;
+        }
+        return new Price($m[1], $m[2]);
+    }
+
+    /**
+     * Result of the last refund of a sale: "approved" (an approved reversal),
+     * "declined", or an empty string while it is not known.
+     */
+    private function refundResult(string $orderId, string $remoteId, int $tries): string
+    {
+        for ($i = 0; $i < $tries; $i++) {
+            if ($i > 0) {
+                sleep(1);
+            }
+            try {
+                $status = $this->getPaymentStatus($orderId, $remoteId);
+            } catch (PaynetEasyException $e) {
+                return '';
+            }
+            $final = trim((string) ($status['status'] ?? ''));
+            $type = strtolower(trim((string) ($status['transaction-type'] ?? '')));
+            if ($final === 'processing') {
+                continue;
+            }
+            // The status of the sale itself (approved sale) does not confirm a refund
+            if ($final === 'approved' && $type === 'reversal') {
+                return 'approved';
+            }
+            if (in_array($final, ['declined', 'error', 'filtered'], TRUE) && in_array($type, ['reversal', ''], TRUE)) {
+                return 'declined';
+            }
+            return '';
+        }
+        return '';
     }
 
     /**
