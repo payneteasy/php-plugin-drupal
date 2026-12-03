@@ -57,13 +57,14 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      */
     const REFUND_PENDING = 'refund_pending:';
 
-    private string $login;
-    private string $control_key;
-    private string $endpoint_id;
-    private bool $logging;
-    private bool $three_d_secure;
-    private string $live_url;
-    private string $sandbox_url;
+    // Defaults: a gateway saved with an incomplete configuration still works
+    private string $login = '';
+    private string $control_key = '';
+    private string $endpoint_id = '';
+    private bool $logging = false;
+    private bool $three_d_secure = false;
+    private string $live_url = '';
+    private string $sandbox_url = '';
     private object $logger;
 
     public function __construct(array $configuration, $plugin_id, $plugin_definition, EntityTypeManagerInterface $entity_type_manager, PaymentTypeManager $payment_type_manager, PaymentMethodTypeManager $payment_method_type_manager, TimeInterface $time, MinorUnitsConverterInterface $minor_units_converter)
@@ -604,7 +605,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     {
         $state = (string) $payment->getRemoteState();
         if (strpos($state, self::REFUND_PENDING) !== 0
-            || !preg_match('/^(\d+(?:\.\d{1,2})?) ([A-Z]{3})$/', substr($state, strlen(self::REFUND_PENDING)), $m)) {
+            || !preg_match('/^(\d+(?:\.\d{1,3})?) ([A-Z]{3})$/', substr($state, strlen(self::REFUND_PENDING)), $m)) {
             return NULL;
         }
         return new Price($m[1], $m[2]);
@@ -984,7 +985,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         if (trim((string) ($status['merchant-order-id'] ?? '')) !== (string) $order->id()
             || trim((string) ($status['paynet-order-id'] ?? '')) === ''
             || !$total || $currency !== $total->getCurrencyCode()
-            || !preg_match('/^\d+(\.\d{1,2})?$/', $amount) || (float) $amount <= 0) {
+            || !preg_match('/^\d+(\.\d{1,3})?$/', $amount) || (float) $amount <= 0) {
             return NULL;
         }
         return new Price($amount, $currency);

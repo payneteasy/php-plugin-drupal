@@ -1,4 +1,4 @@
-commerce_payment.commerce_payment_gateway.plugin.paynetpayment_offsite:
+commerce_payment.commerce_payment_gateway.plugin.commerce_payneteasypayment_offsite:
   type: commerce_payment_gateway_configuration
   mapping:
     login:
@@ -23,7 +23,7 @@ commerce_payment.commerce_payment_gateway.plugin.paynetpayment_offsite:
       type: string
       label: 'Gateway url (SANDBOX)'
 
-commerce_payment.commerce_payment_gateway.plugin.paynetpayment_onsite:
+commerce_payment.commerce_payment_gateway.plugin.commerce_payneteasypayment_onsite:
   type: commerce_payment_gateway_configuration
   mapping:
     login:

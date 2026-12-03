@@ -46,12 +46,13 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
      */
     const FINAL_DECLINED = ['declined', 'filtered', 'error'];
 
-    private string $login;
-    private string $control_key;
-    private string $endpoint_id;
-    private bool $logging;
-    private string $live_url;
-    private string $sandbox_url;
+    // Defaults: a gateway saved with an incomplete configuration still works
+    private string $login = '';
+    private string $control_key = '';
+    private string $endpoint_id = '';
+    private bool $logging = false;
+    private string $live_url = '';
+    private string $sandbox_url = '';
     private object $logger;
     
     public function __construct(array $configuration, $plugin_id, $plugin_definition, EntityTypeManagerInterface $entity_type_manager, PaymentTypeManager $payment_type_manager, PaymentMethodTypeManager $payment_method_type_manager, TimeInterface $time)
@@ -426,7 +427,7 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
         $currency = strtoupper(trim((string) ($remote_state['currency'] ?? '')));
         $remoteId = (string) ($remote_state['paynet-order-id'] ?? '');
 
-        if (!preg_match('/^\d+(\.\d{1,2})?$/', $amount) || !preg_match('/^[A-Z]{3}$/', $currency)) {
+        if (!preg_match('/^\d+(\.\d{1,3})?$/', $amount) || !preg_match('/^[A-Z]{3}$/', $currency)) {
             $this->logger->error('Order ' . $order->id() . ': no amount in the gateway status');
             return FALSE;
         }
