@@ -290,8 +290,18 @@ class PaynetEasyLogger
      */
     public function error(string $message, array $context = []): void
     {
+        $text = $this->maskSensitiveData($message);
         $message = $this->prepareMessage($message, $context, self::LOG_LEVEL_ERROR);
         $this->log($message, self::LOG_LEVEL_ERROR);
+
+        // The file log needs a private file system: the errors are also kept in the site log
+        try {
+            if (class_exists('\Drupal', false)) {
+                \Drupal::logger('commerce_payneteasypayment')->error('@message', ['@message' => $text]);
+            }
+        } catch (\Throwable $e) {
+            // A failed log write must not break the payment
+        }
     }
 
 

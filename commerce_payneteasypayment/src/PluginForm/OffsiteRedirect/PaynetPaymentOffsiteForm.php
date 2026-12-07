@@ -7,6 +7,7 @@ require __DIR__ . '/../../../vendor/autoload.php';
 use Drupal\commerce_payment\PluginForm\PaymentOffsiteForm as BasePaymentOffsiteForm;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\commerce_payneteasypayment\Classes\Api\PaynetApi;
+use Drupal\commerce_payneteasypayment\Classes\Common\GatewayRequestLimit;
 use Drupal\commerce_payneteasypayment\Classes\Common\PaynetEasyLogger;
 use Drupal\commerce_payneteasypayment\Classes\Exception\PaynetEasyException;
 
@@ -53,6 +54,11 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             // An earlier form may be paid already, with the result not recorded
             // yet: the customer goes to the return address, which records it.
             // While the earlier forms cannot be checked, no new form is made.
+            // Every form is a request to the gateway: an address that asks too often waits
+            if (!GatewayRequestLimit::mayBuildForm(\Drupal::request(), (string) $orderId)) {
+                \Drupal::messenger()->addError(t('Too many payment attempts. Please try again later.'));
+                return $form;
+            }
             $prior = $plugin->earlierAttemptStatus($order);
             if ($prior === 'unknown') {
                 \Drupal::messenger()->addError(t('The payment cannot be checked now. Please try again later.'));
@@ -61,7 +67,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             $redirectUrl = $prior === 'approved'
                 ? ['redirect-url' => \Drupal\Core\Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString()]
                 : $this->getPaymentUrl($form);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $context = [
                 'file_exception' => $e->getFile(),
@@ -75,12 +81,15 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                 $orderId ?: ''
             ), $context);
             // The details (e.g. a connection error with the gateway host) are in the log only
-            \Drupal::messenger()->addError(t('The payment could not be started. Please try again.'));
+            \Drupal::messenger()->addError(t('The payment could not be started. Please try again later or choose another payment method.'));
             return $form;
         }
 
         if (empty($redirectUrl['redirect-url'])) {
-            \Drupal::messenger()->addError($redirectUrl['error-message'] ?? t('The payment could not be started. Please try again.'));
+            // The answer of the gateway is in the log only
+            $this->logger->error(sprintf('Payment form refused for order %s: %s', $orderId,
+                trim((string) ($redirectUrl['error-message'] ?? $redirectUrl['type'] ?? 'no redirect url'))));
+            \Drupal::messenger()->addError(t('The payment could not be started. Please try again later or choose another payment method.'));
             return $form;
         }
 
@@ -190,11 +199,25 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             'order_id' => $orderId, 'status' => trim((string) ($response['status'] ?? ''))
         ]);
 
-        if (isset($response['paynet-order-id'])) {
+        // The customer is sent only to a https page with a host name
+        $formUrl = (string) ($response['redirect-url'] ?? '');
+        if ($formUrl !== '' && (strtolower((string) parse_url($formUrl, PHP_URL_SCHEME)) !== 'https'
+            || (string) parse_url($formUrl, PHP_URL_HOST) === '')) {
+            $this->logger->error('Order ' . $orderId . ': the payment form address of the gateway answer is not a https address');
+            unset($response['redirect-url']);
+        }
+
+        $paynetOrderId = trim((string) ($response['paynet-order-id'] ?? ''));
+        if (preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
             // Every attempt is kept: the customer may pay in an older tab
             \Drupal::database()->insert('payneteasy_payments')
-                ->fields(['merchant_order_id' => (int) $response['merchant-order-id'], 'paynet_order_id' => trim((string) $response['paynet-order-id'])])
+                ->fields(['merchant_order_id' => (int) $orderId, 'paynet_order_id' => $paynetOrderId]
+                    + (\Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => \Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetPaymentOffsite::gatewayKey((string) $payment->getPaymentGatewayId())] : []))
                 ->execute();
+        }
+        else {
+            // Without the id of the form the payment could not be found later
+            unset($response['redirect-url']);
         }
 
         return $response;

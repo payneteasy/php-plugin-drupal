@@ -36,6 +36,12 @@ function commerce_payneteasypayment_schema() {
                 'length' => 16,
                 'not null' => FALSE,
             ],
+            'gateway_id' => [
+                'description' => 'Payment gateway of the module that made the attempt: the other gateway does not ask about it',
+                'type' => 'varchar',
+                'length' => 64,
+                'not null' => FALSE,
+            ],
         ],
         'primary key' => ['id'],
         'indexes' => [
@@ -43,6 +49,14 @@ function commerce_payneteasypayment_schema() {
         ],
     ];
     return $schema;
+}
+
+/**
+ * Implements hook_uninstall().
+ */
+function commerce_payneteasypayment_uninstall() {
+    // The times of the payment attempts kept beside the table of the module
+    \Drupal::keyValue('commerce_payneteasypayment.unknown')->deleteAll();
 }
 
 /**
@@ -94,5 +108,16 @@ function commerce_payneteasypayment_update_10104() {
     if ($schema->tableExists('payneteasy_payments') && !$schema->fieldExists('payneteasy_payments', 'final_status')) {
         $schema->addField('payneteasy_payments', 'final_status',
             commerce_payneteasypayment_schema()['payneteasy_payments']['fields']['final_status']);
+    }
+}
+
+/**
+ * Store the payment gateway of every payment attempt.
+ */
+function commerce_payneteasypayment_update_10105() {
+    $schema = \Drupal::database()->schema();
+    if ($schema->tableExists('payneteasy_payments') && !$schema->fieldExists('payneteasy_payments', 'gateway_id')) {
+        $schema->addField('payneteasy_payments', 'gateway_id',
+            commerce_payneteasypayment_schema()['payneteasy_payments']['fields']['gateway_id']);
     }
 }

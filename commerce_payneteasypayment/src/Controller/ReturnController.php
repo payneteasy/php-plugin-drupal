@@ -36,15 +36,48 @@ class ReturnController {
      * @return \Symfony\Component\HttpFoundation\RedirectResponse|array
      */
     public function handle(OrderInterface $commerce_order, Request $request) {
+        try {
+            return $this->route($commerce_order, $request);
+        }
+        catch (\Throwable $e) {
+            // Nothing technical is shown; the gateway sends its notification again
+            \Drupal::logger('commerce_payneteasypayment')->error('Return address failed for order @order: @message', ['@order' => $commerce_order->id(), '@message' => $e->getMessage()]);
+            return $request->query->get('callback') ? new Response('error', 503) : $this->neutralPage();
+        }
+    }
+
+    /**
+     * @return \Symfony\Component\HttpFoundation\Response|array
+     */
+    private function route(OrderInterface $commerce_order, Request $request) {
         $gateway = $commerce_order->get('payment_gateway')->entity;
         $onsite = $gateway && $gateway->getPlugin() instanceof Onsite ? $gateway->getPlugin() : NULL;
+
+        // The gateway of an order is saved after the card step: when a card sale
+        // of the order got no answer the order has none, or still has the one
+        // chosen before. The notification then belongs to the card gateway whose
+        // key has signed it.
+        if ($request->query->get('callback') && !($onsite && $onsite->isSignedCallback($request, $commerce_order))) {
+            foreach (\Drupal::entityTypeManager()->getStorage('commerce_payment_gateway')->loadMultiple() as $candidate) {
+                try {
+                    $plugin = $candidate->getPlugin();
+                }
+                catch (\Throwable $e) {
+                    continue;
+                }
+                if ($plugin instanceof Onsite && $plugin->isSignedCallback($request, $commerce_order)) {
+                    $onsite = $plugin;
+                    break;
+                }
+            }
+        }
 
         // Card payment: the server callback has its own address and no session.
         // It is answered at once, because the gateway may not follow a redirect.
         // A notification signed by the gateway is not limited per address.
         if ($onsite && $request->query->get('callback')) {
             $signed = $onsite->isSignedCallback($request, $commerce_order);
-            if (!$signed && !$this->mayAskGateway($request)) {
+            if (!GatewayRequestLimit::mayAskGateway($request, $signed, (string) $commerce_order->id())) {
                 return new Response('Too many requests', 429);
             }
             try {
@@ -53,6 +86,7 @@ class ReturnController {
                 $onsite->completeFromGateway($commerce_order, $signed && is_scalar($orderid) ? trim((string) $orderid) : NULL);
             }
             catch (\Throwable $e) {
+                \Drupal::logger('commerce_payneteasypayment')->error('Gateway notification failed for order @order: @message', ['@order' => $commerce_order->id(), '@message' => $e->getMessage()]);
                 return new Response('error', 503);
             }
             return new Response('OK');
