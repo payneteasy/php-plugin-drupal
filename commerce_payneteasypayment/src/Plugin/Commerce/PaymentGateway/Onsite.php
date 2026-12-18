@@ -1094,7 +1094,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             return TRUE;
         }
         if (!is_array($info) || empty($info['noted'])) {
-            $store->set($attemptId, ['created' => $created, 'noted' => TRUE]);
+            $store->set($attemptId, ['created' => $created, 'noted' => TRUE] + (is_array($info) ? $info : []));
             \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: the result of an earlier PaynetEasy card payment attempt was not received. The order can be paid again: check the PaynetEasy account for a payment of this order.', ['@order' => $orderId]);
         }
         return FALSE;
@@ -1111,13 +1111,48 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      */
     private function lookupLostSale(string $orderId, string $attemptId): ?string
     {
-        $info = \Drupal::keyValue(self::UNKNOWN_STORE)->get($attemptId);
+        $store = \Drupal::keyValue(self::UNKNOWN_STORE);
+        $info = $store->get($attemptId);
         $since = is_array($info) ? (int) ($info['created'] ?? 0) : 0;
-        // Without its time, or after the time window: no answer can be the sale of the attempt
-        if ($since <= 0 || time() > $since + 3600 + 600) {
+        // Without its time no answer can be the sale of the attempt; an attempt already looked up
+        // after its wait is not asked again
+        // The answer is of the gateway of this payment method: another method of the module asks its own
+        $looked = 'looked:' . PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id());
+        if ($since <= 0 || !empty($info[$looked])) {
             return NULL;
         }
 
+        $found = $this->findLostSale($orderId, $attemptId, $since);
+
+        // After the time window of the attempt the answer about it does not change any more: one
+        // conclusive answer then is enough, later checks of the order do not ask the gateway for
+        // this attempt again
+        $answer = $this->lostSaleAnswers[$orderId] ?? [];
+        $code = isset($answer['error-message']) && is_scalar($answer['error-message']) ? trim((string) $answer['error-message']) : '';
+        // Only an answer that settles the order number: no sale, several sales, or a complete answer
+        // about a sale of this order
+        $complete = TRUE;
+        foreach (['merchant-order-id', 'paynet-order-id', 'transaction-type', 'transaction-date', 'amount', 'currency'] as $name) {
+            $complete = $complete && isset($answer[$name]) && is_scalar($answer[$name]) && trim((string) $answer[$name]) !== '';
+        }
+        $conclusive = in_array($code, ['ORDER_NOT_FOUND', 'AMBIGUOUS_CLIENT_ORDER_ID'], TRUE)
+            || ($complete && trim((string) $answer['merchant-order-id']) === $orderId
+                && preg_match('/^[1-9][0-9]{0,18}$/', trim((string) $answer['paynet-order-id'])));
+        if ($found === NULL && $conclusive && time() > $since + 3600 + 600) {
+            $current = $store->get($attemptId);
+            if (is_array($current)) {
+                $store->set($attemptId, [$looked => TRUE] + $current);
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @see lookupLostSale()
+     */
+    private function findLostSale(string $orderId, string $attemptId, int $since): ?string
+    {
         // One request per order and check: the answer does not depend on the attempt
         if (!array_key_exists($orderId, $this->lostSaleAnswers)) {
             $data = ['login' => $this->login, 'client_orderid' => $orderId];
@@ -1137,8 +1172,10 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         $paynetOrderId = $field('paynet-order-id');
         if ($field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
             if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+                // Only the code of the answer goes to the log
                 $this->logger->error('Order ' . $orderId . ': the sale was not found by the order number: '
-                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)));
+                    . (preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?') . ' '
+                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : ''));
             }
             return NULL;
         }
