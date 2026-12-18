@@ -82,6 +82,13 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     const NOT_A_PAYMENT = ['reversal', 'chargeback'];
 
     /**
+     * Answers of the gateway to a status request by the order number, per order, for one request
+     *
+     * @var array
+     */
+    private $lostSaleAnswers = [];
+
+    /**
      * Key-value collection with the creation time of the attempts without an answer.
      */
     const UNKNOWN_STORE = 'commerce_payneteasypayment.unknown';
@@ -999,8 +1006,23 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 continue;
             }
             if ($id === '0') {
-                $unknown = $this->isUnknownSaleOpen($orderId, (string) $attemptId) || $unknown;
-                continue;
+                // A sale without an answer: the gateway is asked for it by the order number; a
+                // sale found there takes the mark and is checked below like any other attempt
+                $found = $this->lookupLostSale($orderId, (string) $attemptId);
+                if ($found === NULL) {
+                    // Another request may have attached a sale to this attempt meanwhile
+                    $current = (string) \Drupal::database()->select('payneteasy_payments', 'pp')
+                        ->fields('pp', ['paynet_order_id'])
+                        ->condition('pp.id', $attemptId)
+                        ->execute()->fetchField();
+                    if ($current === '' || $current === '0') {
+                        $unknown = $this->isUnknownSaleOpen($orderId, (string) $attemptId) || $unknown;
+                        continue;
+                    }
+                    $found = $current;
+                }
+                $id = $found;
+                $mine[] = (string) $attemptId;
             }
             try {
                 $status = $this->getPaymentStatus($orderId, $id);
@@ -1076,6 +1098,90 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: the result of an earlier PaynetEasy card payment attempt was not received. The order can be paid again: check the PaynetEasy account for a payment of this order.', ['@order' => $orderId]);
         }
         return FALSE;
+    }
+
+    /**
+     * A card sale of the order without an answer (an attempt without a gateway id): the gateway
+     * is asked for the sale by the order number (a status request without the gateway id).
+     * Returns the gateway id of a sale of this order that the order does not know yet, of the
+     * order total and currency, a sale operation created around the time of the attempt: the
+     * attempt takes it and the store gets a log note. Any other answer returns NULL: the attempt
+     * stays as before (it stops a new sale for UNKNOWN_SECONDS). An attempt of an earlier version
+     * without a stored time never takes a sale.
+     */
+    private function lookupLostSale(string $orderId, string $attemptId): ?string
+    {
+        $info = \Drupal::keyValue(self::UNKNOWN_STORE)->get($attemptId);
+        $since = is_array($info) ? (int) ($info['created'] ?? 0) : 0;
+        // Without its time, or after the time window: no answer can be the sale of the attempt
+        if ($since <= 0 || time() > $since + 3600 + 600) {
+            return NULL;
+        }
+
+        // One request per order and check: the answer does not depend on the attempt
+        if (!array_key_exists($orderId, $this->lostSaleAnswers)) {
+            $data = ['login' => $this->login, 'client_orderid' => $orderId];
+            $data['control'] = $this->signString($this->configuration['login'] . $orderId, $this->configuration['control_key']);
+            try {
+                $this->lostSaleAnswers[$orderId] = (array) (new PaynetApi())->status($data, $this->gatewayUrl(), $this->configuration['endpoint_id']);
+            } catch (\Throwable $e) {
+                $this->logger->error('Order ' . $orderId . ': the sale was not looked up by the order number (' . get_class($e) . ')');
+                $this->lostSaleAnswers[$orderId] = [];
+            }
+        }
+        $answer = $this->lostSaleAnswers[$orderId];
+
+        $field = function (string $name) use ($answer): string {
+            return isset($answer[$name]) && is_scalar($answer[$name]) ? trim((string) $answer[$name]) : '';
+        };
+        $paynetOrderId = $field('paynet-order-id');
+        if ($field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
+            if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+                $this->logger->error('Order ' . $orderId . ': the sale was not found by the order number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)));
+            }
+            return NULL;
+        }
+
+        $db = \Drupal::database();
+        $known = $db->select('payneteasy_payments', 'pp')
+            ->fields('pp', ['id'])
+            ->condition('pp.merchant_order_id', $orderId)
+            ->condition('pp.paynet_order_id', $paynetOrderId)
+            ->range(0, 1)
+            ->execute()->fetchField();
+        if ($known) {
+            return NULL;
+        }
+
+        // The same order number may belong to another shop on the endpoint, to an old database or
+        // to the other gateway of the module: only the sale of the amount the sale sent (what was
+        // due) and its currency, created around the time of the attempt, is taken (the gateway
+        // gives the time with its zone)
+        $order = $this->entityTypeManager->getStorage('commerce_order')->load($orderId);
+        $total = $order ? ($order->getBalance() ?: $order->getTotalPrice()) : NULL;
+        $created = strtotime($field('transaction-date'));
+        if (!$total || strtolower($field('transaction-type')) !== 'sale'
+            || !is_numeric($field('amount')) || (int) round((float) $field('amount') * 100) !== (int) round((float) $total->getNumber() * 100)
+            || strtoupper($field('currency')) !== strtoupper($total->getCurrencyCode())
+            || !$created || $created < $since - 600 || $created > $since + 3600) {
+            $this->logger->error('Order ' . $orderId . ': the payment ' . $paynetOrderId . ' found by the order number is not the sale of this order (operation, amount, currency or time), not attached');
+            return NULL;
+        }
+
+        $updated = $db->update('payneteasy_payments')
+            ->fields(['paynet_order_id' => $paynetOrderId]
+                + (PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())] : []))
+            ->condition('id', $attemptId)
+            ->condition('paynet_order_id', 0)
+            ->execute();
+        if (!$updated) {
+            return NULL;
+        }
+        \Drupal::keyValue(self::UNKNOWN_STORE)->delete($attemptId);
+        \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: the PaynetEasy card payment @id, whose request got no answer, was found in the gateway and attached to the order.', ['@order' => $orderId, '@id' => $paynetOrderId]);
+
+        return $paynetOrderId;
     }
 
     /**
