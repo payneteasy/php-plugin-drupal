@@ -57,6 +57,10 @@ function commerce_payneteasypayment_schema() {
 function commerce_payneteasypayment_uninstall() {
     // The times of the payment attempts kept beside the table of the module
     \Drupal::keyValue('commerce_payneteasypayment.unknown')->deleteAll();
+    // The payments the store was told about
+    \Drupal::keyValue('commerce_payneteasypayment.notes')->deleteAll();
+    // The payment forms checked for a second payment of a paid order
+    \Drupal::keyValue('commerce_payneteasypayment.scan')->deleteAll();
 }
 
 /**
