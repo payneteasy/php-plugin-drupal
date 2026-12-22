@@ -64,9 +64,37 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                 \Drupal::messenger()->addError(t('The payment cannot be checked now. Please try again later.'));
                 return $form;
             }
-            $redirectUrl = $prior === 'approved'
+            // The saved payments cover the order: nothing is owed, no new payment. The order
+            // is finished and the customer goes the way of a paid form (the return address).
+            if ($prior === 'paid') {
+                $plugin->completePaidOrder($order);
+            }
+            // A card payment of the order may have been made: no new payment
+            if ($prior === 'card') {
+                \Drupal::messenger()->addWarning(t('The result of the payment is not known yet. Please do not pay again: the store will check the payment and contact you.'));
+                return $form;
+            }
+            if ($prior === 'processing') {
+                \Drupal::messenger()->addWarning(t('Your payment is being processed. Please do not pay the order again.'));
+                return $form;
+            }
+            $due = NULL;
+            if ($prior === '') {
+                // Charge what the saved payments leave owed, counted from the order read again
+                // now; when nothing is owed the order is finished instead of making a form
+                $due = $plugin->amountOwed($order);
+                if (!$due) {
+                    \Drupal::messenger()->addError(t('The payment cannot be checked now. Please try again later.'));
+                    return $form;
+                }
+                if (!$due->isPositive()) {
+                    $plugin->completePaidOrder($order);
+                    $due = NULL;
+                }
+            }
+            $redirectUrl = !$due
                 ? ['redirect-url' => \Drupal\Core\Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString()]
-                : $this->getPaymentUrl($form);
+                : $this->getPaymentUrl($form, $due);
         } catch (\Throwable $e) {
             // Handle exception and log error
             $context = [
@@ -83,6 +111,12 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
             // The details (e.g. a connection error with the gateway host) are in the log only
             \Drupal::messenger()->addError(t('The payment could not be started. Please try again later or choose another payment method.'));
             return $form;
+        }
+        finally {
+            // The form is made (or not): the order lock kept by the check is released
+            if (isset($plugin, $prior) && $prior === '') {
+                $plugin->releaseFormLock($order);
+            }
         }
 
         if (empty($redirectUrl['redirect-url'])) {
@@ -103,7 +137,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
      * @param array $form - payment form array, used to get the return URL
      * @return array
      */
-    private function getPaymentUrl(array $form): array
+    private function getPaymentUrl(array $form, \Drupal\commerce_price\Price $due): array
     {
         $payment = $this->entity;
         $order = $payment->getOrder();
@@ -111,9 +145,8 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
         $plugin = $payment->getPaymentGateway()->getPlugin();
         $configuration = $plugin->getConfiguration();
         $email = $order->getEmail();
-        // Charge what is still due: after a partial payment the balance, not the total.
-        $due = $order->getBalance() ?: $order->getTotalPrice();
-        $amount = $due ? number_format((float) $due->getNumber(), 2, '.', '') : 0;
+        // What the saved payments leave owed (see buildConfigurationForm())
+        $amount = number_format((float) $due->getNumber(), 2, '.', '');
 //        $return_url = $form['#return_url'];
 //        $cancel_url = $form['#cancel_url'];
         // The customer comes back through a public route that re-issues the

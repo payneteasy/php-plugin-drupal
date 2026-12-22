@@ -63,6 +63,13 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     const UNKNOWN_SECONDS = 1800;
 
     /**
+     * Age of an attempt without a gateway id before its sale is looked up by the order
+     * number: longer than a sale request may last (35 seconds), with a margin, so a sale
+     * still waiting for its answer is not taken by another request.
+     */
+    const LOOKUP_DELAY_SECONDS = 90;
+
+    /**
      * The earlier attempts of the order could not be checked now.
      */
     const STATUS_UNCHECKED = 'unchecked';
@@ -72,6 +79,12 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      * sale request and the status requests made before it.
      */
     const SALE_LOCK_SECONDS = 300.0;
+
+    /**
+     * Life time of the refund lock of a payment: longer than the longest refund,
+     * up to seven gateway requests of at most 35 seconds each with pauses between them.
+     */
+    const REFUND_LOCK_SECONDS = 300.0;
     /** How long the notification leaves the placing of the order to the customer's request that has just recorded the payment */
     const PLACING_SECONDS = 5.0;
     const PLACING_STORE = 'commerce_payneteasypayment.placing';
@@ -89,9 +102,28 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     private $lostSaleAnswers = [];
 
     /**
+     * The payment form gateways of the module by stored gateway key, once loaded.
+     *
+     * @var \Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetPaymentOffsite[]|null
+     */
+    private $formGateways = NULL;
+
+    /**
      * Key-value collection with the creation time of the attempts without an answer.
      */
     const UNKNOWN_STORE = 'commerce_payneteasypayment.unknown';
+
+    /**
+     * Key-value collection with the payments the store has been told about (see
+     * notePayment()), by order, gateway, payment id, operation and status.
+     */
+    const NOTE_STORE = 'commerce_payneteasypayment.notes';
+
+    /**
+     * Exception code of a signed notification about an approved sale that is no
+     * attempt of its order: it is answered 400, the gateway need not send it again.
+     */
+    const NOT_AN_ATTEMPT = 400;
 
     // Defaults: a gateway saved with an incomplete configuration still works
     private string $login = '';
@@ -398,11 +430,24 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
 
         $paynetApi = new PaynetApi();
 
-        $response = $paynetApi->saleDirect(
-            $data,
-            $action_url,
-            $this->configuration['endpoint_id']
-        );
+        // The attempt is kept, with its time, before the request leaves: if no answer is
+        // ever handled (the answer is lost or this request stops while it waits), the
+        // order keeps an attempt without a gateway id and no new sale is sent for a while
+        $marker = $this->insertSaleMark($orderId);
+
+        try {
+            $response = $paynetApi->saleDirect(
+                $data,
+                $action_url,
+                $this->configuration['endpoint_id']
+            );
+        } catch (PaynetEasyException $e) {
+            if (!$e->isRequestLeft()) {
+                // The request did not leave or the gateway refused it: no sale was made
+                $this->removeSaleMark($marker);
+            }
+            throw $e;
+        }
 
         // Logging output
         $this->logger->debug(
@@ -412,14 +457,17 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
 
         $paynetOrderId = trim((string) ($response['paynet-order-id'] ?? ''));
         if (preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
-            // Every attempt is kept: the customer may pay in an older tab
+            // Every attempt is kept: the customer may pay in an older tab. The attempt
+            // written before the request takes the gateway id.
             try {
-                \Drupal::database()->insert('payneteasy_payments')
-                    ->fields(['merchant_order_id' => (int) $orderId, 'paynet_order_id' => $paynetOrderId]
-                        + (PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())] : []))
+                \Drupal::database()->update('payneteasy_payments')
+                    ->fields(['paynet_order_id' => $paynetOrderId])
+                    ->condition('id', $marker)
                     ->execute();
+                \Drupal::keyValue(self::UNKNOWN_STORE)->delete((string) $marker);
             } catch (\Throwable $e) {
-                // The sale exists but is not kept: the caller marks the result as unknown
+                // The sale exists but is not kept: the attempt stays without the id and the
+                // caller marks the result as unknown
                 $this->logger->error('Order ' . $orderId . ': the sale ' . $paynetOrderId . ' was made but could not be stored: ' . $e->getMessage());
                 \Drupal::logger('commerce_payneteasypayment')->error('Order @order: PaynetEasy sale @id was made but could not be stored. Check it in the PaynetEasy account.', ['@order' => $orderId, '@id' => $paynetOrderId]);
                 throw new PaynetEasyException('The sale could not be stored', [], 0, $e);
@@ -429,8 +477,50 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             // Neither a sale id nor a refusal: the sale may have been made
             throw new PaynetEasyException('The answer to the sale request cannot be read');
         }
+        else {
+            // The gateway refused the request without a sale id: no sale was made
+            $this->removeSaleMark($marker);
+        }
 
         return $response;
+    }
+
+    /**
+     * Writes an attempt without a gateway id for the sale about to be sent, with
+     * its time: until the answer brings the id it stops a new sale of the order.
+     * Returns the id of the attempt.
+     */
+    private function insertSaleMark(string $orderId): string
+    {
+        $marker = (string) \Drupal::database()->insert('payneteasy_payments')
+            ->fields(['merchant_order_id' => (int) $orderId, 'paynet_order_id' => 0]
+                + (PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())] : []))
+            ->execute();
+        try {
+            \Drupal::keyValue(self::UNKNOWN_STORE)->set($marker, ['created' => time(), 'noted' => FALSE]);
+        } catch (\Throwable $e) {
+            // No sale is sent without the time of its attempt
+            $this->removeSaleMark($marker);
+            throw $e;
+        }
+        return $marker;
+    }
+
+    /**
+     * Removes the attempt written before a sale request that certainly made no sale.
+     */
+    private function removeSaleMark(string $marker): void
+    {
+        try {
+            \Drupal::database()->delete('payneteasy_payments')
+                ->condition('id', $marker)
+                ->condition('paynet_order_id', 0)
+                ->execute();
+            \Drupal::keyValue(self::UNKNOWN_STORE)->delete($marker);
+        } catch (\Throwable $e) {
+            // The attempt stays: the order waits for the end of its time, as for a lost answer
+            $this->logger->error('Order attempt ' . $marker . ' could not be removed: ' . $e->getMessage());
+        }
     }
 
 
@@ -515,14 +605,11 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 // and would place it a second time, so the customer goes to the end
                 $fresh = $this->entityTypeManager->getStorage('commerce_order')->loadUnchanged($orderId);
                 if ($fresh && $fresh->getState()->getId() !== 'draft'
-                    && $this->entityTypeManager->getStorage('commerce_payment')->loadByProperties(['order_id' => $orderId, 'remote_id' => $remoteId])) {
+                    && self::isRecordedPayment((string) $orderId, $remoteId, (string) $this->parentEntity->id())) {
                     throw new NeedsRedirectException(Url::fromRoute('commerce_checkout.form', ['commerce_order' => $orderId, 'step' => 'complete'], ['absolute' => TRUE])->toString());
                 }
                 // The server callback may have recorded this sale already
-                if (!$this->entityTypeManager->getStorage('commerce_payment')->loadByProperties([
-                    'order_id' => $orderId,
-                    'remote_id' => $remoteId,
-                ])) {
+                if (!self::isRecordedPayment((string) $orderId, $remoteId, (string) $this->parentEntity->id())) {
                     $payment->setAmount($paid);
                     $payment->setState('completed');
                     $payment->setRemoteId($remoteId);
@@ -545,6 +632,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             }
             if ($due->isNegative()) {
                 $this->logger->error('Order ' . $orderId . ': paid more than the order total, the difference is ' . $due->multiply('-1')->getNumber() . ' ' . $due->getCurrencyCode());
+                self::noteExtraPayment((string) $orderId, (string) $this->parentEntity->id(), $remoteId);
             }
             return;
         } elseif (in_array($remoteStatus, ['declined', 'filtered'], true)) {
@@ -567,7 +655,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         // A double submit of the refund form must not send two refunds
         $lock = \Drupal::lock();
         $lockName = 'commerce_payneteasypayment:refund:' . $payment->id();
-        if (!$lock->acquire($lockName, 150.0)) {
+        if (!$lock->acquire($lockName, self::REFUND_LOCK_SECONDS)) {
             throw new PaymentGatewayException('A refund of this payment is being sent. Please wait and check the payment.');
         }
         try {
@@ -911,13 +999,9 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                     throw new PaymentGatewayException('The payment could not be started. Please try again later or choose another payment method.');
                 }
                 // The request was sent and got no answer: the sale may have been made.
-                // The attempt is kept without a gateway id, so for a while no new sale
-                // is sent for the order; a signed gateway notification can bring the id.
-                $marker = \Drupal::database()->insert('payneteasy_payments')
-                    ->fields(['merchant_order_id' => (int) $order->id(), 'paynet_order_id' => 0]
-                        + (PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())] : []))
-                    ->execute();
-                \Drupal::keyValue(self::UNKNOWN_STORE)->set((string) $marker, ['created' => time(), 'noted' => FALSE]);
+                // The attempt written before the request stays without a gateway id, so
+                // for a while no new sale is sent for the order; a signed gateway
+                // notification or the lookup by the order number can bring the id.
                 $this->logger->error('Sale request failed for order ' . $order->id() . ', the result is not known: ' . $e->getMessage());
                 \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: the PaynetEasy sale request got no answer, the result of the card payment is not known. Check the payment in the PaynetEasy account.', ['@order' => $order->id()]);
                 \Drupal::messenger()->addWarning($this->unknownResultMessage());
@@ -954,7 +1038,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         if (in_array($state, ['processing', self::STATUS_UNKNOWN], TRUE)) {
             return $state;
         }
-        if ($state === 'approved' && !in_array(trim((string) ($status['paynet-order-id'] ?? '')), $this->recordedRemoteIds((string) $order->id()), TRUE)) {
+        if ($state === 'approved' && !self::isRecordedPayment((string) $order->id(), trim((string) ($status['paynet-order-id'] ?? '')), (string) $this->parentEntity->id())) {
             return $state;
         }
         return '';
@@ -976,7 +1060,10 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             ->orderBy('pp.id', 'DESC')
             ->range(0, 20)
             ->execute()->fetchAllKeyed();
-        $recorded = $this->recordedRemoteIds($orderId);
+        // Recorded as a payment of this gateway (an attempt without a stored gateway: of any)
+        $recorded = function (string $id) use ($orderId): bool {
+            return self::isRecordedPayment($orderId, $id, (string) $this->parentEntity->id());
+        };
         // Attempts known to be made by this gateway: only an error answer about one of
         // them blocks a new sale (an older row without the gateway may be a foreign one)
         $mine = [];
@@ -987,22 +1074,27 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 ->condition('pp.gateway_id', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id()))
                 ->execute()->fetchCol());
         }
-        // Attempts of the other gateway of the module are asked with its own settings
+        // Attempts of the other gateways of the module are asked with their own settings
         $foreign = [];
         if (PaynetPaymentOffsite::hasGatewayColumn()) {
             $foreign = \Drupal::database()->select('payneteasy_payments', 'pp')
-                ->fields('pp', ['id'])
+                ->fields('pp', ['id', 'gateway_id'])
                 ->condition('pp.merchant_order_id', $orderId)
                 ->isNotNull('pp.gateway_id')
                 ->condition('pp.gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'NOT IN')
-                ->execute()->fetchCol();
+                ->execute()->fetchAllKeyed();
         }
 
         $processing = $latest = $failed = NULL;
         $unknown = FALSE;
         foreach ($attempts as $attemptId => $id) {
             $id = (string) $id;
-            if (in_array((string) $attemptId, array_map('strval', $foreign), TRUE)) {
+            if (isset($foreign[$attemptId])) {
+                // A payment form of the module: while it may be paid (approved and not recorded,
+                // in progress, not readable) no card sale is sent
+                if ($id !== '0' && $this->formAttemptBlocks($orderId, $id, (string) $foreign[$attemptId])) {
+                    $unknown = TRUE;
+                }
                 continue;
             }
             if ($id === '0') {
@@ -1027,7 +1119,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             try {
                 $status = $this->getPaymentStatus($orderId, $id);
             } catch (PaynetEasyException $e) {
-                if (!in_array($id, $recorded, TRUE)) {
+                if (!$recorded($id)) {
                     $failed = $failed ?? $e;
                 }
                 continue;
@@ -1035,7 +1127,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             // An error answer says nothing about the sale: it may be paid, so the
             // attempt counts as not checked, like a failed request
             if (PaynetApi::isErrorAnswer($status)) {
-                if (in_array($id, $recorded, TRUE) || !in_array((string) $attemptId, $mine, TRUE)) {
+                if ($recorded($id) || !in_array((string) $attemptId, $mine, TRUE)) {
                     // Already recorded as a payment, or not known to be a sale of this gateway
                     continue;
                 }
@@ -1048,14 +1140,23 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 continue;
             }
             $state = trim((string) ($status['status'] ?? ''));
-            if ($state === 'approved' && !in_array($id, $recorded, TRUE)
-                && in_array(strtolower(trim((string) ($status['transaction-type'] ?? ''))), self::NOT_A_PAYMENT, TRUE)) {
-                // The sale was paid and never recorded, and the money has gone back
-                // since (a refund made in the gateway account): it is not a payment
-                $this->logger->error('Order ' . $orderId . ': sale ' . $id . ' is not recorded and has a later ' . trim((string) $status['transaction-type']) . ' at the gateway, it is not taken as a payment');
+            $type = strtolower(trim((string) ($status['transaction-type'] ?? '')));
+            if (!in_array($type, ['', 'sale'], TRUE) && !$recorded($id)
+                && !($state === 'approved' && in_array($type, self::NOT_A_PAYMENT, TRUE) && self::relevantAttempts($orderId, (string) $this->parentEntity->id()) === 1)) {
+                // Any operation but a sale (a refund, chargeback, cancel) of a sale not recorded
+                // here, next to other attempts or not an approved refund: never a payment, left
+                // to the store, the order is not changed and not paid again
+                self::notePayment($orderId, (string) $this->parentEntity->id(), $id, $type, $state);
+                $unknown = TRUE;
+                continue;
+            }
+            if ($state === 'approved' && !in_array($type, ['', 'sale'], TRUE)) {
+                // Only a sale is a payment: an approved refund or chargeback (the money has
+                // gone back, e.g. a refund made in the gateway account) never is
+                $this->logger->error('Order ' . $orderId . ': sale ' . $id . ' has a later ' . $type . ' at the gateway, it is not taken as a payment');
                 $status['status'] = $state = 'reversed';
             }
-            if ($state === 'approved' && !in_array($id, $recorded, TRUE)) {
+            if ($state === 'approved' && !$recorded($id)) {
                 return $status;
             }
             if ($state === 'processing' && $processing === NULL) {
@@ -1101,6 +1202,134 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     }
 
     /**
+     * For the payment form gateway of the module, under the order lock it holds: whether a
+     * card attempt of this gateway without an answer still stops a new payment of the order. The sale of the attempt is
+     * looked up by the order number first (see lookupLostSale()).
+     *
+     * Returns "approved" or "processing" for a sale of the attempt found at the gateway,
+     * "open" while the attempt waits for its result, "failed" when the gateway could not be
+     * asked, and an empty string when the attempt no longer stops a payment.
+     */
+    public function lostSaleGate(OrderInterface $order, string $attemptId): string
+    {
+        $this->setPayneteasyLogger();
+        $orderId = (string) $order->id();
+        // The caller holds the order lock, like the card step
+        try {
+            $found = $this->lookupLostSale($orderId, $attemptId);
+            if ($found === NULL) {
+                // Another request may have attached a sale to this attempt meanwhile
+                $current = (string) \Drupal::database()->select('payneteasy_payments', 'pp')
+                    ->fields('pp', ['paynet_order_id'])
+                    ->condition('pp.id', $attemptId)
+                    ->execute()->fetchField();
+                if ($current === '' || $current === '0') {
+                    // After its wait the attempt no longer stops a payment, as at the card step,
+                    // also when the lookup keeps failing (the store is told once)
+                    if (!$this->isUnknownSaleOpen($orderId, $attemptId)) {
+                        return '';
+                    }
+                    // The lookup could not be finished when the gateway gave no answer
+                    return array_key_exists($orderId, $this->lostSaleAnswers) && $this->lostSaleAnswers[$orderId] === [] ? 'failed' : 'open';
+                }
+                $found = $current;
+            }
+            return $this->cardAttemptGate($order, $found);
+        } catch (\Throwable $e) {
+            $this->logger->error('Order ' . $orderId . ': the card attempt without an answer could not be checked: ' . $e->getMessage());
+            return 'failed';
+        }
+    }
+
+    /**
+     * For the payment form gateway of the module: whether the card sale $paynetOrderId of
+     * this gateway stops a new payment of the order. "approved" (paid and not recorded, or
+     * a refund or chargeback of it that is left to the store), "processing", "failed" (its
+     * status could not be read or is not final), or an empty string (recorded, or a declined
+     * sale, which is kept as final: the gateway is not asked about it again).
+     */
+    public function cardAttemptGate(OrderInterface $order, string $paynetOrderId): string
+    {
+        $this->setPayneteasyLogger();
+        $orderId = (string) $order->id();
+        // Recorded as a payment of this gateway (gateway and id together)
+        if (self::isRecordedPayment((string) $orderId, (string) $paynetOrderId, (string) $this->parentEntity->id())) {
+            return '';
+        }
+        try {
+            $status = $this->saleStatus($orderId, $paynetOrderId);
+        } catch (\Throwable $e) {
+            $this->logger->error('Order ' . $orderId . ': the card sale ' . $paynetOrderId . ' could not be checked: ' . $e->getMessage());
+            return 'failed';
+        }
+        $state = trim((string) ($status['status'] ?? ''));
+        $type = strtolower(trim((string) ($status['transaction-type'] ?? '')));
+        if (!in_array($type, ['', 'sale'], TRUE)) {
+            // A refund or chargeback of a sale not recorded here: left to the store, and no
+            // new payment while it is not settled
+            self::notePayment($orderId, (string) $this->parentEntity->id(), $paynetOrderId, $type, $state);
+            return 'approved';
+        }
+        if ($state === 'approved') {
+            // Paid and not recorded: the store is told, no new payment
+            self::notePayment($orderId, (string) $this->parentEntity->id(), $paynetOrderId, $type, $state, 'a card payment not recorded on the order');
+        }
+        if (in_array($state, ['approved', 'processing'], TRUE)) {
+            return $state;
+        }
+        if (!in_array($state, ['declined', 'filtered', 'error'], TRUE)) {
+            return 'failed';
+        }
+        if (trim((string) ($status['type'] ?? '')) === 'status-response'
+            && \Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status')) {
+            // Only the attempt of this gateway
+            $query = \Drupal::database()->update('payneteasy_payments')
+                ->fields(['final_status' => $state])
+                ->condition('merchant_order_id', (int) $orderId)
+                ->condition('paynet_order_id', $paynetOrderId);
+            if (PaynetPaymentOffsite::hasGatewayColumn()) {
+                $query->condition($query->orConditionGroup()
+                    ->isNull('gateway_id')
+                    ->condition('gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'IN'));
+            }
+            $query->execute();
+        }
+        return '';
+    }
+
+    /**
+     * TRUE when the endpoint of this gateway confirms $paynetOrderId as a sale of
+     * the order (it answers about that sale of that order).
+     */
+    public function confirmsSale(OrderInterface $order, string $paynetOrderId): bool
+    {
+        $this->setPayneteasyLogger();
+        try {
+            $this->saleStatus((string) $order->id(), $paynetOrderId);
+            return TRUE;
+        } catch (\Throwable $e) {
+            return FALSE;
+        }
+    }
+
+    /**
+     * The status answer of the gateway about the sale $paynetOrderId of the order.
+     *
+     * @throws \Drupal\commerce_payneteasypayment\Classes\Exception\PaynetEasyException
+     *   when the gateway could not be asked or did not answer about this sale
+     */
+    private function saleStatus(string $orderId, string $paynetOrderId): array
+    {
+        $status = $this->getPaymentStatus($orderId, $paynetOrderId);
+        if (PaynetApi::isErrorAnswer($status)
+            || trim((string) ($status['merchant-order-id'] ?? '')) !== $orderId
+            || trim((string) ($status['paynet-order-id'] ?? '')) !== $paynetOrderId) {
+            throw new PaynetEasyException('The gateway did not answer about the sale ' . $paynetOrderId);
+        }
+        return $status;
+    }
+
+    /**
      * A card sale of the order without an answer (an attempt without a gateway id): the gateway
      * is asked for the sale by the order number (a status request without the gateway id).
      * Returns the gateway id of a sale of this order that the order does not know yet, of the
@@ -1115,10 +1344,13 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         $info = $store->get($attemptId);
         $since = is_array($info) ? (int) ($info['created'] ?? 0) : 0;
         // Without its time no answer can be the sale of the attempt; an attempt already looked up
-        // after its wait is not asked again
+        // after its wait is not asked again, a younger one may still wait for its answer
         // The answer is of the gateway of this payment method: another method of the module asks its own
         $looked = 'looked:' . PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id());
         if ($since <= 0 || !empty($info[$looked])) {
+            return NULL;
+        }
+        if (time() - $since < self::LOOKUP_DELAY_SECONDS) {
             return NULL;
         }
 
@@ -1203,6 +1435,9 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             || strtoupper($field('currency')) !== strtoupper($total->getCurrencyCode())
             || !$created || $created < $since - 600 || $created > $since + 3600) {
             $this->logger->error('Order ' . $orderId . ': the payment ' . $paynetOrderId . ' found by the order number is not the sale of this order (operation, amount, currency or time), not attached');
+            // The store is told once per found payment; the attempt keeps its usual wait
+            self::notePayment($orderId, (string) $this->parentEntity->id(), $paynetOrderId, strtolower($field('transaction-type')), $field('status'),
+                'found by the order number for a card payment request without an answer; its operation, amount, currency or time do not match that request, so it is not attached');
             return NULL;
         }
 
@@ -1222,6 +1457,92 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     }
 
     /**
+     * TRUE if $paynetOrderId is a card attempt of this gateway for the order (an
+     * attempt stored before the gateway of attempts was kept counts too).
+     */
+    private function isOwnAttempt(string $orderId, string $paynetOrderId): bool
+    {
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
+            return FALSE;
+        }
+        $query = \Drupal::database()->select('payneteasy_payments', 'pp');
+        $query->addField('pp', 'id');
+        $query->condition('pp.merchant_order_id', (int) $orderId);
+        $query->condition('pp.paynet_order_id', $paynetOrderId);
+        if (PaynetPaymentOffsite::hasGatewayColumn()) {
+            $query->condition($query->orConditionGroup()
+                ->isNull('pp.gateway_id')
+                ->condition('pp.gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'IN'));
+        }
+        return (bool) $query->range(0, 1)->execute()->fetchField();
+    }
+
+    /**
+     * TRUE when the payment form $paynetOrderId of the form gateway with the stored key
+     * $key may be paid (see PaynetPaymentOffsite::formAttemptGate()).
+     */
+    private function formAttemptBlocks(string $orderId, string $paynetOrderId, string $key): bool
+    {
+        if ($this->formGateways === NULL) {
+            $this->formGateways = [];
+            foreach ($this->entityTypeManager->getStorage('commerce_payment_gateway')->loadMultiple() as $gateway) {
+                try {
+                    $plugin = $gateway->getPlugin();
+                } catch (\Throwable $e) {
+                    continue;
+                }
+                if ($plugin instanceof PaynetPaymentOffsite) {
+                    $this->formGateways[PaynetPaymentOffsite::gatewayKey((string) $gateway->id())] = $plugin;
+                }
+            }
+        }
+        $form = $this->formGateways[$key] ?? NULL;
+        $order = $form ? $this->entityTypeManager->getStorage('commerce_order')->load($orderId) : NULL;
+        return $order && $form->formAttemptGate($order, $paynetOrderId) !== '';
+    }
+
+    /**
+     * TRUE when the refund the gateway shows for the sale $paynetOrderId ($status) is
+     * covered by the refunds this module has recorded (or sent) for its payment.
+     */
+    private function isOwnRefund(string $orderId, string $paynetOrderId, array $status): bool
+    {
+        if (strtolower(trim((string) ($status['transaction-type'] ?? ''))) !== 'reversal') {
+            return FALSE;
+        }
+        $local = 0.0;
+        foreach ($this->entityTypeManager->getStorage('commerce_payment')->loadByProperties(['order_id' => $orderId, 'remote_id' => $paynetOrderId, 'payment_gateway' => $this->parentEntity->id()]) as $payment) {
+            $pending = $this->pendingRefund($payment);
+            $local += (float) $payment->getRefundedAmount()->getNumber() + ($pending ? (float) $pending->getNumber() : 0.0);
+        }
+        $total = trim((string) ($status['total-reversal-amount'] ?? ''));
+        return $local > 0 && (!preg_match('/^\d+(\.\d+)?$/', $total) || (int) round((float) $total * 1000) <= (int) round($local * 1000));
+    }
+
+    /**
+     * The number of attempts of the order that count for the gateway $gatewayId (the
+     * gateway entity id): its own and those stored without a gateway, with a gateway id,
+     * not kept as declined.
+     */
+    public static function relevantAttempts(string $orderId, string $gatewayId): int
+    {
+        $query = \Drupal::database()->select('payneteasy_payments', 'pp');
+        $query->condition('pp.merchant_order_id', (int) $orderId);
+        $query->condition('pp.paynet_order_id', 0, '<>');
+        if (PaynetPaymentOffsite::hasGatewayColumn()) {
+            $query->condition($query->orConditionGroup()
+                ->isNull('pp.gateway_id')
+                ->condition('pp.gateway_id', ['', PaynetPaymentOffsite::gatewayKey($gatewayId)], 'IN'));
+        }
+        if (\Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status')) {
+            $query->condition($query->orConditionGroup()
+                ->isNull('pp.final_status')
+                ->condition('pp.final_status', ['declined', 'filtered', 'error'], 'NOT IN'));
+        }
+        return (int) $query->countQuery()->execute()->fetchField();
+    }
+
+    /**
      * Gateway ids of the payments recorded for the order.
      */
     private function recordedRemoteIds(string $orderId): array
@@ -1236,20 +1557,28 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     /**
      * Takes the gateway id from a signed gateway notification for a sale whose
      * answer was lost, after the gateway confirms the id belongs to this order.
+     *
+     * FALSE when the order has an attempt without a gateway id and the gateway did
+     * not confirm the id of the notification for it: the notification is not done.
      */
-    private function adoptCallbackAttempt(string $orderId, string $paynetOrderId): void
+    private function adoptCallbackAttempt(string $orderId, string $paynetOrderId): bool
     {
         if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)) {
-            return;
+            return TRUE;
         }
         $db = \Drupal::database();
-        $marker = $db->select('payneteasy_payments', 'pp')
+        // Only an attempt of this gateway (or one stored without its gateway): an attempt
+        // of another gateway never changes its gateway
+        $query = $db->select('payneteasy_payments', 'pp')
             ->fields('pp', ['id'])
             ->condition('pp.merchant_order_id', $orderId)
-            ->condition('pp.paynet_order_id', 0)
-            ->orderBy('pp.id', 'DESC')
-            ->range(0, 1)
-            ->execute()->fetchField();
+            ->condition('pp.paynet_order_id', 0);
+        if (PaynetPaymentOffsite::hasGatewayColumn()) {
+            $query->condition($query->orConditionGroup()
+                ->isNull('pp.gateway_id')
+                ->condition('pp.gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'IN'));
+        }
+        $marker = $query->orderBy('pp.id', 'DESC')->range(0, 1)->execute()->fetchField();
         $known = $db->select('payneteasy_payments', 'pp')
             ->fields('pp', ['id'])
             ->condition('pp.merchant_order_id', $orderId)
@@ -1257,10 +1586,11 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             ->range(0, 1)
             ->execute()->fetchField();
         if (!$marker || $known) {
-            return;
+            return TRUE;
         }
         $status = $this->getPaymentStatus($orderId, $paynetOrderId);
-        if (trim((string) ($status['merchant-order-id'] ?? '')) === $orderId
+        if (!PaynetApi::isErrorAnswer($status)
+            && trim((string) ($status['merchant-order-id'] ?? '')) === $orderId
             && trim((string) ($status['paynet-order-id'] ?? '')) === $paynetOrderId) {
             $db->update('payneteasy_payments')
                 ->fields(['paynet_order_id' => $paynetOrderId]
@@ -1269,7 +1599,75 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 ->execute();
             \Drupal::keyValue(self::UNKNOWN_STORE)->delete((string) $marker);
             $this->logger->debug('Order ' . $orderId . ': the gateway id of the sale without an answer is taken from the notification');
+            return TRUE;
         }
+        // An error answer or an answer about another sale: the id is not taken now
+        $this->logger->error('Order ' . $orderId . ': the gateway did not confirm the sale of the notification for the attempt without an answer');
+        return FALSE;
+    }
+
+    /**
+     * Tells the store about a payment of the order that the module leaves to it: the
+     * order is not changed by it. One site-log warning per order, payment gateway
+     * ($gatewayId, the gateway entity id), payment id, operation and status; it names
+     * the payment ids of the order. $what says why (optional).
+     */
+    public static function notePayment(string $orderId, string $gatewayId, string $paynetOrderId, string $operation, string $status, string $what = ''): void
+    {
+        $store = \Drupal::keyValue(self::NOTE_STORE);
+        $key = $orderId . ':' . PaynetPaymentOffsite::gatewayKey($gatewayId) . ':' . $paynetOrderId . ':' . $operation . ':' . $status;
+        if (!$store->setIfNotExists($key, time())) {
+            return;
+        }
+        try {
+            $ids = \Drupal::database()->select('payneteasy_payments', 'pp')
+                ->fields('pp', ['paynet_order_id'])
+                ->condition('pp.merchant_order_id', (int) $orderId)
+                ->condition('pp.paynet_order_id', 0, '<>')
+                ->orderBy('pp.id')
+                ->execute()->fetchCol();
+            \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: PaynetEasy shows @operation @status for payment @id@what. The order is not changed by it: check the payments of the order in the PaynetEasy account (payment ids of the order: @ids).', [
+            '@order' => $orderId,
+            '@id' => $paynetOrderId,
+            '@operation' => $operation !== '' ? $operation : 'sale',
+            '@status' => $status !== '' ? $status : 'no status',
+            '@what' => $what !== '' ? ' (' . $what . ')' : '',
+            '@ids' => $ids ? implode(', ', $ids) : 'none',
+            ]);
+        } catch (\Throwable $e) {
+            // Not written: the next check or notification writes it
+            $store->delete($key);
+            throw $e;
+        }
+    }
+
+    /**
+     * Tells the store once about an approved payment recorded on an order that was
+     * paid already, or that takes the saved payments above the order total.
+     */
+    public static function noteExtraPayment(string $orderId, string $gatewayId, string $paynetOrderId): void
+    {
+        self::notePayment($orderId, $gatewayId, $paynetOrderId, 'sale', 'approved', 'one more payment of an order that is paid already, or above the order total; it is recorded on the order, refund it if the order was paid twice');
+    }
+
+    /**
+     * TRUE if the payment $paynetOrderId of the order is recorded. For an attempt whose
+     * gateway is stored only a payment of the gateway $gatewayId (the gateway entity id)
+     * counts; for an attempt stored without its gateway (an earlier version) any payment
+     * of the order with this id counts.
+     */
+    public static function isRecordedPayment(string $orderId, string $paynetOrderId, string $gatewayId): bool
+    {
+        $properties = ['order_id' => $orderId, 'remote_id' => $paynetOrderId];
+        if (PaynetPaymentOffsite::hasGatewayColumn() && (string) \Drupal::database()->select('payneteasy_payments', 'pp')
+                ->fields('pp', ['gateway_id'])
+                ->condition('pp.merchant_order_id', (int) $orderId)
+                ->condition('pp.paynet_order_id', $paynetOrderId)
+                ->range(0, 1)
+                ->execute()->fetchField() !== '') {
+            $properties['payment_gateway'] = $gatewayId;
+        }
+        return (bool) \Drupal::entityTypeManager()->getStorage('commerce_payment')->loadByProperties($properties);
     }
 
     /**
@@ -1309,14 +1707,24 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      * Nothing from the request is used: the status is asked from the gateway.
      * Only the gateway id of a signed notification ($callbackId) is taken for a
      * sale whose answer was lost, after the gateway confirms it.
+     *
+     * A signed notification that reports a final status ($callbackStatus) is
+     * answered by its own sale: it is done when the gateway shows that sale final
+     * and an approved sale is recorded. While the sale is not final, its status
+     * cannot be read, an approved sale is not recorded, or its id could not be
+     * given to the attempt without an answer, an exception is thrown and the
+     * gateway sends the notification again.
      */
-    public function completeFromGateway(OrderInterface $order, ?string $callbackId = NULL): void
+    public function completeFromGateway(OrderInterface $order, ?string $callbackId = NULL, ?string $callbackStatus = NULL): void
     {
         $this->setPayneteasyLogger();
         $this->logger->setOption('additionalCommonText', 'completeFromGateway-' . rand(1111, 9999));
         $orderId = (string) $order->id();
         $lock = \Drupal::lock();
         $lockName = 'commerce_payneteasypayment:order:' . $orderId;
+        // Only a notification that itself reports "processing" may be answered
+        // before the payment is final
+        $finalNotice = $callbackId !== NULL && $callbackStatus !== 'processing';
 
         if ($callbackId !== NULL) {
             // The sale request of this order may still be waiting for its answer:
@@ -1329,12 +1737,82 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 }
             }
             try {
-                $this->adoptCallbackAttempt($orderId, $callbackId);
+                $adopted = $this->adoptCallbackAttempt($orderId, $callbackId);
             } finally {
                 $lock->release($lockName);
             }
+            if (!$adopted) {
+                // The attempt without an answer keeps waiting for this id: the gateway
+                // sends the notification again
+                throw new PaynetEasyException('Order ' . $orderId . ': the sale of the notification is not confirmed for the attempt without an answer');
+            }
             $order = $this->entityTypeManager->getStorage('commerce_order')->loadUnchanged($orderId);
         }
+
+        if ($callbackId !== NULL && preg_match('/^[1-9][0-9]{0,18}$/', $callbackId) && !$this->isOwnAttempt($orderId, $callbackId)) {
+            // Not a card attempt of this gateway for the order (a payment form, say), and no
+            // attempt without an answer took it: the notification is refused
+            $this->logger->error('Order ' . $orderId . ': the notification names a payment ' . $callbackId . ' that is not a card attempt of this order');
+            if ($callbackStatus === 'approved') {
+                // Money may have been taken (the status of the notification is signed too):
+                // the store is told once
+                self::notePayment($orderId, (string) $this->parentEntity->id(), $callbackId, 'sale', 'approved', 'not a card payment attempt of this order, it is not recorded');
+            }
+            throw new PaynetEasyException('Order ' . $orderId . ': the sale ' . $callbackId . ' of the notification is not an attempt of the order', [], self::NOT_AN_ATTEMPT);
+        }
+
+        $notified = NULL;
+        if ($finalNotice && preg_match('/^[1-9][0-9]{0,18}$/', (string) $callbackId)) {
+            // The notification is answered by its own sale: another sale of the order
+            // neither holds it back nor stands for it
+            $notified = $this->saleStatus($orderId, (string) $callbackId);
+            $state = trim((string) ($notified['status'] ?? ''));
+            $type = strtolower(trim((string) ($notified['transaction-type'] ?? '')));
+            if (!in_array($state, ['approved', 'declined', 'filtered', 'error'], TRUE)) {
+                throw new PaynetEasyException('Order ' . $orderId . ': the sale ' . $callbackId . ' of the notification is not final yet');
+            }
+            if (!in_array($type, ['', 'sale'], TRUE)) {
+                // A refund or chargeback: a refund this module has made of the recorded payment
+                // needs nothing; any other is left to the store, the order is not changed
+                if (!$this->isOwnRefund($orderId, (string) $callbackId, $notified)) {
+                    self::notePayment($orderId, (string) $this->parentEntity->id(), (string) $callbackId, $type, $state);
+                }
+                return;
+            }
+            if ($state !== 'approved') {
+                // A declined sale: nothing to record
+                return;
+            }
+        }
+
+        if ($callbackId !== NULL && $notified === NULL) {
+            // A notification that reports "processing" (or names no valid id): nothing
+            // final to record; other attempts of the order do not hold it back
+            return;
+        }
+        // The approved sale of the notification is recorded with the answer just checked
+        $this->completeOrder($order, $callbackId, $notified);
+
+        if ($notified !== NULL
+            && !self::isRecordedPayment($orderId, (string) $callbackId, (string) $this->parentEntity->id())) {
+            if ($this->approvedPrice($notified, $order)) {
+                throw new PaynetEasyException('Order ' . $orderId . ': the approved sale ' . $callbackId . ' of the notification is not recorded yet');
+            }
+            // Another currency or no amount: it cannot be recorded, the store checks it
+            self::notePayment($orderId, (string) $this->parentEntity->id(), (string) $callbackId, 'sale', 'approved', 'it does not match the order amount or currency, it is not recorded');
+        }
+    }
+
+    /**
+     * Records the approved sale the gateway shows for the order and places the
+     * order (see completeFromGateway()). With $notified (the checked approved
+     * answer about the sale $callbackId) that sale is recorded.
+     */
+    private function completeOrder(OrderInterface $order, ?string $callbackId, ?array $notified = NULL): void
+    {
+        $orderId = (string) $order->id();
+        $lock = \Drupal::lock();
+        $lockName = 'commerce_payneteasypayment:order:' . $orderId;
 
         // The gateway of the order is saved after the card step: an order whose
         // card sale got no answer has none, or the one chosen before. Only a
@@ -1353,13 +1831,13 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         }
         if ($order->getState()->getId() !== 'draft') {
             if ($callbackId !== NULL) {
-                $this->recordLatePayment($order, $callbackId);
+                $this->recordLatePayment($order, $callbackId, $notified);
             }
             return;
         }
         // A failed status request is passed on: the server callback is then
         // answered with an error, so the gateway may send it again.
-        $status = $this->getPaymentStatus($orderId);
+        $status = $notified ?? $this->getPaymentStatus($orderId);
         if (trim((string) ($status['status'] ?? '')) !== 'approved') {
             return;
         }
@@ -1368,7 +1846,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         $paid = $this->approvedPrice($status, $order);
         if (!$paid) {
             $this->logger->error('Order ' . $orderId . ': the gateway answer does not match the order');
-            \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: an approved PaynetEasy payment does not match the order (amount or currency changed after the charge). The payment is not recorded: check it in the PaynetEasy account.', ['@order' => $orderId]);
+            self::notePayment($orderId, (string) $this->parentEntity->id(), trim((string) ($status['paynet-order-id'] ?? '')), 'sale', 'approved', 'it does not match the order amount or currency, it is not recorded');
             return;
         }
         $remoteId = trim((string) $status['paynet-order-id']);
@@ -1391,7 +1869,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         }
         try {
             $storage = $this->entityTypeManager->getStorage('commerce_payment');
-            if (!$storage->loadByProperties(['order_id' => $orderId, 'remote_id' => $remoteId])) {
+            if (!self::isRecordedPayment((string) $orderId, (string) $remoteId, (string) $this->parentEntity->id())) {
                 $storage->create([
                     'state' => 'completed',
                     'amount' => $paid,
@@ -1412,6 +1890,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             }
             if ($due->isNegative()) {
                 $this->logger->error('Order ' . $orderId . ': paid more than the order total, the difference is ' . $due->multiply('-1')->getNumber() . ' ' . $due->getCurrencyCode());
+                self::noteExtraPayment((string) $orderId, (string) $this->parentEntity->id(), $remoteId);
             }
             if (!$own) {
                 // The checkout of the order has not passed the card step: the payment
@@ -1451,21 +1930,16 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
      * payment of it. The payment is recorded, the store can refund it.
      *
      * Only for a sale the module has sent for this order, with the id of a
-     * signed notification; the status is asked from the gateway.
+     * signed notification; the status is asked from the gateway unless the
+     * checked answer about the sale is given ($status).
      */
-    private function recordLatePayment(OrderInterface $order, string $paynetOrderId): void
+    private function recordLatePayment(OrderInterface $order, string $paynetOrderId, ?array $status = NULL): void
     {
         $orderId = (string) $order->id();
-        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)
-            || !\Drupal::database()->select('payneteasy_payments', 'pp')
-                ->fields('pp', ['id'])
-                ->condition('pp.merchant_order_id', $orderId)
-                ->condition('pp.paynet_order_id', $paynetOrderId)
-                ->range(0, 1)
-                ->execute()->fetchField()) {
+        if (!$this->isOwnAttempt($orderId, $paynetOrderId)) {
             return;
         }
-        $status = $this->getPaymentStatus($orderId, $paynetOrderId);
+        $status = $status ?? $this->getPaymentStatus($orderId, $paynetOrderId);
         if (trim((string) ($status['status'] ?? '')) !== 'approved'
             || trim((string) ($status['paynet-order-id'] ?? '')) !== $paynetOrderId
             || in_array(strtolower(trim((string) ($status['transaction-type'] ?? ''))), self::NOT_A_PAYMENT, TRUE)
@@ -1483,7 +1957,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         }
         try {
             $storage = $this->entityTypeManager->getStorage('commerce_payment');
-            if ($storage->loadByProperties(['order_id' => $orderId, 'remote_id' => $paynetOrderId])) {
+            if (self::isRecordedPayment((string) $orderId, (string) $paynetOrderId, (string) $this->parentEntity->id())) {
                 return;
             }
             $storage->create([
@@ -1495,7 +1969,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 'remote_state' => 'approved',
             ])->save();
             $this->logger->error('Order ' . $orderId . ': one more approved sale ' . $paynetOrderId . ' is recorded');
-            \Drupal::logger('commerce_payneteasypayment')->warning('Order @order: PaynetEasy reports one more approved card payment (@id) besides the one that paid the order. The payment is recorded on the order; refund it if the order was paid twice.', ['@order' => $orderId, '@id' => $paynetOrderId]);
+            self::noteExtraPayment($orderId, (string) $this->parentEntity->id(), $paynetOrderId);
         } finally {
             $lock->release($lockName);
         }
