@@ -415,17 +415,20 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
 
         $orderId = $request->get('client_orderid') ?? $request->get('merchant_order') ?? '';
         $orderId = is_scalar($orderId) ? (string) $orderId : '';
-        if (!ctype_digit($orderId)) {
+        // Who sends it is decided before the order is read: a notification that is not
+        // signed by this gateway gets the same answer for any order number, and
+        // nothing is read, written or asked from the gateway for it
+        if (!ctype_digit($orderId)
+            || !GatewayRequestLimit::isSignedByGateway($request, $orderId, (string) ($this->configuration['control_key'] ?? ''))) {
             return new Response('Bad request', 400);
+        }
+        // The same notification is taken at most once in a short window
+        if (!GatewayRequestLimit::isFirstNotice($request)) {
+            return new Response('error', 503, ['Retry-After' => (string) GatewayRequestLimit::NOTICE_WINDOW]);
         }
         /** @var \Drupal\commerce_order\Entity\OrderInterface|null $order */
         $order = $this->entityTypeManager->getStorage('commerce_order')->load($orderId);
-        $signed = GatewayRequestLimit::isSignedByGateway($request, $orderId, (string) ($this->configuration['control_key'] ?? ''));
         if (!$order || $order->get('payment_gateway')->target_id != $this->parentEntity->id()) {
-            // Anyone can send such a request: it is counted before it is logged
-            if (!GatewayRequestLimit::mayAskGateway($request, $signed, $orderId)) {
-                return new Response('Too many requests', 429);
-            }
             if ($order) {
                 // A payment form of this gateway may have been paid after the order was
                 // switched to another payment method: the store is told about it
@@ -445,18 +448,12 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
             return new Response('Unknown order', 404);
         }
 
-        // Anyone can call this address: only a notification signed by the gateway
-        // is not limited per address.
-        if (!GatewayRequestLimit::mayAskGateway($request, $signed, $orderId)) {
-            return new Response('Too many requests', 429);
-        }
-
         // The status and the payment id of a signed notification are signed too
         $status = $request->get('status');
         $notified = $request->get('orderid');
-        return $this->updateFromGateway($order, $signed,
-            $signed && is_scalar($status) ? trim((string) $status) : '',
-            $signed && is_scalar($notified) ? trim((string) $notified) : '');
+        return $this->updateFromGateway($order, TRUE,
+            is_scalar($status) ? trim((string) $status) : '',
+            is_scalar($notified) ? trim((string) $notified) : '');
     }
 
     /**

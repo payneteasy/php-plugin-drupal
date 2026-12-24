@@ -1,25 +1,23 @@
+# The order number is a plain parameter, not an entity: the controller decides
+# who is asking before it reads the order, so a missing order gets the same
+# answer as any other order. The paths are the same as before the change, so
+# the return addresses of orders started earlier still lead here.
 commerce_payneteasypayment.return:
-  path: '/payneteasy/return/{commerce_order}'
+  path: '/payneteasy/return/{order_id}'
   defaults:
     _controller: '\Drupal\commerce_payneteasypayment\Controller\ReturnController::handle'
   requirements:
     _access: 'TRUE'
-    commerce_order: '\d+'
+    order_id: '[1-9]\d*'
   options:
-    parameters:
-      commerce_order:
-        type: entity:commerce_order
     no_cache: TRUE
 
 commerce_payneteasypayment.three_d_secure:
-  path: '/payneteasy/3ds/{commerce_order}'
+  path: '/payneteasy/3ds/{order_id}'
   defaults:
     _controller: '\Drupal\commerce_payneteasypayment\Controller\ReturnController::threeDSecure'
   requirements:
     _access: 'TRUE'
-    commerce_order: '\d+'
+    order_id: '[1-9]\d*'
   options:
-    parameters:
-      commerce_order:
-        type: entity:commerce_order
     no_cache: TRUE

@@ -125,3 +125,10 @@ function commerce_payneteasypayment_update_10105() {
             commerce_payneteasypayment_schema()['payneteasy_payments']['fields']['gateway_id']);
     }
 }
+
+/**
+ * Rebuild the routes: the result addresses take a plain order number now.
+ */
+function commerce_payneteasypayment_update_10106() {
+    \Drupal::service('router.builder')->setRebuildNeeded();
+}
