@@ -376,7 +376,10 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
 
         // After 3-D Secure the customer and the server callback come to the route
         // of the module: the checkout return route serves only off-site gateways.
-        $return_url = Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString();
+        // The customer address carries the return token of the order; the server
+        // callback is signed by the gateway and needs none.
+        $return_url = GatewayRequestLimit::customerUrl('commerce_payneteasypayment.return', (string) $orderId, (string) ($this->configuration['control_key'] ?? ''));
+        $callback_url = GatewayRequestLimit::moduleUrl('commerce_payneteasypayment.return', (string) $orderId, ['callback' => 1]);
 
         // Logging input
         $this->logger->debug(
@@ -422,7 +425,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             'redirect_fail_url' => $return_url,
             'redirect_url' => $return_url,
             // The server callback has no checkout session: it is answered at once
-            'server_callback_url' => $return_url . '?callback=1',
+            'server_callback_url' => $callback_url,
         ];
         $data['control'] = $this->signPaymentRequest($data, $this->configuration['endpoint_id'], $this->configuration['control_key']);
 
@@ -569,7 +572,7 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             if (!empty($status['html'])) {
                 // The bank asks for 3-D Secure: its page is shown by the module,
                 // the customer comes back to this step when it is passed.
-                throw new NeedsRedirectException(Url::fromRoute('commerce_payneteasypayment.three_d_secure', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString());
+                throw new NeedsRedirectException(GatewayRequestLimit::customerUrl('commerce_payneteasypayment.three_d_secure', (string) $orderId, (string) ($this->configuration['control_key'] ?? '')));
             }
             \Drupal::messenger()->addWarning($this->t('Your payment is still being processed. Please wait a moment and submit your order again without re-entering your card details.'));
             throw new PaymentGatewayException('PaynetEasy payment for order ' . $orderId . ' is still processing.');
@@ -1693,11 +1696,12 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
     }
 
     /**
-     * TRUE if the server callback is signed by the gateway for this order.
+     * TRUE if the server callback is signed by the gateway for this order number
+     * (checked before the order is read).
      */
-    public function isSignedCallback(Request $request, OrderInterface $order): bool
+    public function isSignedCallback(Request $request, string $orderId): bool
     {
-        return GatewayRequestLimit::isSignedByGateway($request, (string) $order->id(), (string) ($this->configuration['control_key'] ?? ''));
+        return GatewayRequestLimit::isSignedByGateway($request, $orderId, (string) ($this->configuration['control_key'] ?? ''));
     }
 
     /**

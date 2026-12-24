@@ -93,7 +93,7 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                 }
             }
             $redirectUrl = !$due
-                ? ['redirect-url' => \Drupal\Core\Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString()]
+                ? ['redirect-url' => GatewayRequestLimit::customerUrl('commerce_payneteasypayment.return', (string) $orderId, (string) $this->control_key)]
                 : $this->getPaymentUrl($form, $due);
         } catch (\Throwable $e) {
             // Handle exception and log error
@@ -151,7 +151,8 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
 //        $cancel_url = $form['#cancel_url'];
         // The customer comes back through a public route that re-issues the
         // request as GET, so the guest session cookie is sent (see ReturnController).
-        $return_url = \Drupal\Core\Url::fromRoute('commerce_payneteasypayment.return', ['commerce_order' => $orderId], ['absolute' => TRUE])->toString();
+        // The address carries the return token of the order.
+        $return_url = GatewayRequestLimit::customerUrl('commerce_payneteasypayment.return', (string) $orderId, (string) ($configuration['control_key'] ?? ''));
         // The gateway's server-to-server callback has no session: send it to the notify route.
         $notify_url = $plugin->getNotifyUrl()->toString();
 
