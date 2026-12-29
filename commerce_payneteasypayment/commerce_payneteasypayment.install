@@ -61,6 +61,8 @@ function commerce_payneteasypayment_uninstall() {
     \Drupal::keyValue('commerce_payneteasypayment.notes')->deleteAll();
     // The payment forms checked for a second payment of a paid order
     \Drupal::keyValue('commerce_payneteasypayment.scan')->deleteAll();
+    // The payment forms kept for opening again
+    \Drupal::keyValueExpirable('commerce_payneteasypayment.form')->deleteAll();
 }
 
 /**

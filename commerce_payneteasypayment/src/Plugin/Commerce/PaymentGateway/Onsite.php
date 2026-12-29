@@ -1063,6 +1063,16 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             ->orderBy('pp.id', 'DESC')
             ->range(0, 20)
             ->execute()->fetchAllKeyed();
+        // Attempts the gateway has already declined do not change any more: their stored
+        // status is used and the gateway is not asked again
+        $final = [];
+        if ($attempts && \Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status')) {
+            $final = \Drupal::database()->select('payneteasy_payments', 'pp')
+                ->fields('pp', ['id', 'final_status'])
+                ->condition('pp.id', array_keys($attempts), 'IN')
+                ->condition('pp.final_status', PaynetPaymentOffsite::FINAL_DECLINED, 'IN')
+                ->execute()->fetchAllKeyed();
+        }
         // Recorded as a payment of this gateway (an attempt without a stored gateway: of any)
         $recorded = function (string $id) use ($orderId): bool {
             return self::isRecordedPayment($orderId, $id, (string) $this->parentEntity->id());
@@ -1098,6 +1108,15 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
                 if ($id !== '0' && $this->formAttemptBlocks($orderId, $id, (string) $foreign[$attemptId])) {
                     $unknown = TRUE;
                 }
+                continue;
+            }
+            if ($id !== '0' && isset($final[$attemptId])) {
+                $latest = $latest ?? [
+                    'type' => 'status-response',
+                    'status' => (string) $final[$attemptId],
+                    'paynet-order-id' => $id,
+                    'merchant-order-id' => $orderId,
+                ];
                 continue;
             }
             if ($id === '0') {
@@ -1161,6 +1180,11 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
             }
             if ($state === 'approved' && !$recorded($id)) {
                 return $status;
+            }
+            // A decline of the sale itself is final: not asked about again (a sale recorded as a
+            // payment is left as it is)
+            if (!$recorded($id)) {
+                $this->keepCardDecline($orderId, $id, $status);
             }
             if ($state === 'processing' && $processing === NULL) {
                 $processing = $status;
@@ -1283,21 +1307,35 @@ class Onsite extends OnsitePaymentGatewayBase implements OnsiteInterface
         if (!in_array($state, ['declined', 'filtered', 'error'], TRUE)) {
             return 'failed';
         }
-        if (trim((string) ($status['type'] ?? '')) === 'status-response'
-            && \Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status')) {
-            // Only the attempt of this gateway
-            $query = \Drupal::database()->update('payneteasy_payments')
-                ->fields(['final_status' => $state])
-                ->condition('merchant_order_id', (int) $orderId)
-                ->condition('paynet_order_id', $paynetOrderId);
-            if (PaynetPaymentOffsite::hasGatewayColumn()) {
-                $query->condition($query->orConditionGroup()
-                    ->isNull('gateway_id')
-                    ->condition('gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'IN'));
-            }
-            $query->execute();
-        }
+        $this->keepCardDecline($orderId, $paynetOrderId, $status);
         return '';
+    }
+
+    /**
+     * Keeps a declined card sale of this gateway as final: the gateway is not asked
+     * about it again. Only a decline of the sale itself, in a status answer (a declined
+     * refund leaves the sale paid).
+     */
+    private function keepCardDecline(string $orderId, string $paynetOrderId, array $status): void
+    {
+        $state = trim((string) ($status['status'] ?? ''));
+        if (trim((string) ($status['type'] ?? '')) !== 'status-response'
+            || !in_array(strtolower(trim((string) ($status['transaction-type'] ?? ''))), ['', 'sale'], TRUE)
+            || !in_array($state, PaynetPaymentOffsite::FINAL_DECLINED, TRUE)
+            || !\Drupal::database()->schema()->fieldExists('payneteasy_payments', 'final_status')) {
+            return;
+        }
+        // Only the attempt of this gateway
+        $query = \Drupal::database()->update('payneteasy_payments')
+            ->fields(['final_status' => $state])
+            ->condition('merchant_order_id', (int) $orderId)
+            ->condition('paynet_order_id', $paynetOrderId);
+        if (PaynetPaymentOffsite::hasGatewayColumn()) {
+            $query->condition($query->orConditionGroup()
+                ->isNull('gateway_id')
+                ->condition('gateway_id', ['', PaynetPaymentOffsite::gatewayKey((string) $this->parentEntity->id())], 'IN'));
+        }
+        $query->execute();
     }
 
     /**
