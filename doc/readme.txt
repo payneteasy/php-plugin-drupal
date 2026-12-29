@@ -21,3 +21,8 @@ Installation of the PaynetEasy payment module for Drupal Commerce
 5. The control key is stored in the gateway configuration and goes into a configuration export. To keep
    it out of the export, set it in settings.php:
    $config['commerce_payment.commerce_payment_gateway.<gateway id>']['configuration']['control_key'] = 'KEY';
+
+6. The Direct payment method (On-site) charges the card when the customer submits the card details,
+   which Drupal Commerce does in the Payment information pane. To charge the card right before the
+   order is placed, move the Payment information pane to the Review step of the checkout flow
+   (Commerce, then Configuration, then Checkout flows).

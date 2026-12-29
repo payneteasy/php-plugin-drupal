@@ -61,6 +61,18 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
     const SCAN_STORE = 'commerce_payneteasypayment.scan';
 
     /**
+     * Store of the payment form last made for an order (its gateway id, address, amount and
+     * currency), kept OPEN_FORM_SECONDS: while the gateway reports that form as processing,
+     * the customer is sent to it again instead of a new form.
+     */
+    const FORM_STORE = 'commerce_payneteasypayment.form';
+
+    /**
+     * Seconds a payment form is opened again
+     */
+    const OPEN_FORM_SECONDS = 900;
+
+    /**
      * How long one check for a second payment may ask about payment forms, seconds.
      */
     const SCAN_SECONDS = 120;
@@ -1109,17 +1121,20 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
     }
 
     /**
-     * Gets the order status from the Paynet API.
-     * @param string $orderId - order ID
-     * @return array
+     * Address of the open payment form that earlierAttemptStatus() found ("reuse")
      */
+    private string $openFormUrl = '';
+
     /**
      * Status of the earlier payments of the order that blocks a new form:
      * "approved" (a form paid, not recorded yet), "unknown" (the gateway could not
      * be asked), "card" (a payment of the order may have been made: a card sale
      * without an answer or not recorded, or a payment left to the store),
-     * "processing" (a card sale in progress) or "paid" (the saved payments cover
-     * the order); an empty string otherwise.
+     * "processing" (a card sale in progress, or the last payment form in progress
+     * for another amount), "reuse" (the last payment form, made less than
+     * OPEN_FORM_SECONDS ago for the same amount, is in progress: the customer is sent
+     * to it again, see openFormUrl()) or "paid" (the saved payments cover the order);
+     * an empty string otherwise.
      */
     public function earlierAttemptStatus(OrderInterface $order): string
     {
@@ -1211,6 +1226,27 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
                 && !Onsite::isRecordedPayment((string) $order->id(), trim((string) ($status['paynet-order-id'] ?? '')), (string) $this->parentEntity->id())) {
                 return 'approved';
             }
+            // The last payment form of the order is in progress (the customer may be paying it
+            // in another tab): the customer goes to the same form while it is less than
+            // OPEN_FORM_SECONDS old and for the same amount; for another amount no new form is
+            // made meanwhile. An older form, or one this version did not keep, does not block.
+            if ($state === 'processing') {
+                $open = \Drupal::keyValueExpirable(self::FORM_STORE)->get(self::gatewayKey((string) $this->parentEntity->id()) . ':' . $order->id());
+                if (is_array($open) && (string) ($open['paynet_order_id'] ?? '') !== ''
+                    && (string) ($open['paynet_order_id'] ?? '') === trim((string) ($status['paynet-order-id'] ?? ''))
+                    && in_array(strtolower(trim((string) ($status['transaction-type'] ?? ''))), ['', 'sale'], TRUE)) {
+                    $fresh = $this->entityTypeManager->getStorage('commerce_order')->loadUnchanged($order->id());
+                    $due = $fresh ? $this->dueByPayments($fresh) : NULL;
+                    $url = (string) ($open['url'] ?? '');
+                    if ($due && $url !== '' && strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https'
+                        && number_format((float) $due->getNumber(), 2, '.', '') === (string) ($open['amount'] ?? '')
+                        && $due->getCurrencyCode() === (string) ($open['currency'] ?? '')) {
+                        $this->openFormUrl = $url;
+                        return 'reuse';
+                    }
+                    return 'processing';
+                }
+            }
             if ($state === Onsite::STATUS_UNKNOWN) {
                 // A payment of the order is left to the store
                 return 'card';
@@ -1237,6 +1273,26 @@ class PaynetpaymentOffsite extends OffsitePaymentGatewayBase
                 $lock->release($lockName);
             }
         }
+    }
+
+    /**
+     * Address of the open payment form found by earlierAttemptStatus() ("reuse")
+     */
+    public function openFormUrl(): string
+    {
+        return $this->openFormUrl;
+    }
+
+    /**
+     * Keeps the payment form just made for the order (see FORM_STORE)
+     */
+    public function keepOpenForm(OrderInterface $order, string $paynetOrderId, string $url, string $amount, string $currency): void
+    {
+        \Drupal::keyValueExpirable(self::FORM_STORE)->setWithExpire(
+            self::gatewayKey((string) $this->parentEntity->id()) . ':' . $order->id(),
+            ['paynet_order_id' => $paynetOrderId, 'url' => $url, 'amount' => $amount, 'currency' => $currency],
+            self::OPEN_FORM_SECONDS
+        );
     }
 
     /**

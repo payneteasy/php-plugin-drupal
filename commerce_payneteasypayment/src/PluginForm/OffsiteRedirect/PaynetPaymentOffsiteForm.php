@@ -92,9 +92,15 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                     $due = NULL;
                 }
             }
-            $redirectUrl = !$due
-                ? ['redirect-url' => GatewayRequestLimit::customerUrl('commerce_payneteasypayment.return', (string) $orderId, (string) $this->control_key)]
-                : $this->getPaymentUrl($form, $due);
+            if ($prior === 'reuse') {
+                // The last payment form, still in progress, is opened again
+                $redirectUrl = ['redirect-url' => $plugin->openFormUrl()];
+            }
+            else {
+                $redirectUrl = !$due
+                    ? ['redirect-url' => GatewayRequestLimit::customerUrl('commerce_payneteasypayment.return', (string) $orderId, (string) $this->control_key)]
+                    : $this->getPaymentUrl($form, $due);
+            }
         } catch (\Throwable $e) {
             // Handle exception and log error
             $context = [
@@ -248,6 +254,16 @@ class PaynetPaymentOffsiteForm extends BasePaymentOffsiteForm
                 ->fields(['merchant_order_id' => (int) $orderId, 'paynet_order_id' => $paynetOrderId]
                     + (\Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetPaymentOffsite::hasGatewayColumn() ? ['gateway_id' => \Drupal\commerce_payneteasypayment\Plugin\Commerce\PaymentGateway\PaynetPaymentOffsite::gatewayKey((string) $payment->getPaymentGatewayId())] : []))
                 ->execute();
+            // The form is opened again while it is in progress (see earlierAttemptStatus())
+            if (!empty($response['redirect-url'])) {
+                try {
+                    $plugin->keepOpenForm($order, $paynetOrderId, (string) $response['redirect-url'], $amount, $due->getCurrencyCode());
+                }
+                catch (\Throwable $e) {
+                    // The form is made: only its next opening makes a new one
+                    $this->logger->error('Order ' . $orderId . ': the payment form was not kept for opening again: ' . $e->getMessage());
+                }
+            }
         }
         else {
             // Without the id of the form the payment could not be found later
